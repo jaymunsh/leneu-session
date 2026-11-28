@@ -126,6 +126,14 @@ No command is needed. The bundled skill handles these:
 - *"Log this one"* adds a manual entry for something the hook can't see, such as a reason or a constraint.
 - *"Where did I leave off?"* finds the latest record, checks it against the repository, and briefs you.
 
+### Using it with an Orca bot
+
+Turned on in an Orca bot folder (`~/.orca/bots/<bot>`), it runs in bot mode. Ask the bot to turn leneu-session on, or run `python3 <plugin path>/scripts/session_hook.py --init` in the bot folder.
+
+- **Only the Home Chat is recorded.** A chat woken by a Slack, GitHub or Linear thread or by an automation posts its last reply outside, so it gets no logging and no checkpoint requests.
+- **"Start fresh" instead of `/clear`.** When the context grows, the bot asks you to tell it to start fresh. When you do, it runs `orca bot new-chat`, and the new Home Chat receives the latest checkpoint and carries on without asking first.
+- Restoring after compaction works as usual in the Home Chat. A Home Chat opened any other way, such as by an Orca restart, receives nothing.
+
 ## Commands
 
 | Command | What it does |
