@@ -115,7 +115,7 @@ Done criteria keep a resumed session from stopping early or running past the goa
 
 **Several terminals on one folder.** Each record carries a session tag, and each `/clear` remembers which session it continues. A terminal's `/clear` therefore restores its own latest checkpoint or handoff and its own turns, even when another terminal saved something more recently or the session you just cleared never saved a checkpoint. Worktrees have separate folders and never mix.
 
-Injected text is capped at 8,000 characters. An oversized checkpoint keeps its beginning and end, because the next actions come last, and gets a note pointing to the full record.
+The checkpoint and later turns are capped at 8,000 characters, and the whole injected text, guidance included, stays under 9,500. An oversized checkpoint keeps its beginning and end, because the next actions come last, and gets a note pointing to the full record.
 
 ### Asking about past work
 
