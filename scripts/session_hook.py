@@ -410,6 +410,41 @@ def _new_turns(entries, cursor):
     return parse_turns(entries)[-1:]
 
 
+def home_only(handler):
+    """봇 폴더에서는 홈 채팅만 처리한다. 스레드·자동화 대화의 마지막 답은 Slack 등 바깥에 그대로 올라가므로
+    기록도 체크포인트 요청도 하지 않고, 상태에도 남기지 않아 홈 채팅의 줄기를 밀어내지 않는다.
+    SessionStart는 홈인지 알기 전에 오므로 bot_context가 따로 판단한다."""
+    def run(data):
+        root = find_root(data.get("cwd"))
+        if root is not None and is_orca_bot(root) and not _bot_home(root, data):
+            return None
+        return handler(data)
+    run.__name__ = handler.__name__
+    return run
+
+
+def _bot_home(root, data):
+    """한 번 홈으로 확인한 세션은 상태로 판단한다. 봇 transcript는 100MB를 넘기도 해 매번 읽지 않는다."""
+    sid = data.get("session_id") or "?"
+    state = load_state(root)
+    if state.get(sid, {}).get("home"):
+        return True
+    if not _is_home(load_transcript(data.get("transcript_path")), None):
+        return False
+    state.setdefault(sid, {})["home"] = True
+    save_state(root, state)
+    return True
+
+
+def _is_home(entries, sess):
+    """홈 채팅인가. transcript의 마지막 이름으로 판단하고, 이름이 아직 없으면 지난 판단을 쓴다. 모르면 아니다."""
+    for e in reversed(entries):
+        if e.get("type") == "custom-title" and isinstance(e.get("customTitle"), str):
+            return e["customTitle"] == ORCA_HOME
+    return bool((sess or {}).get("home"))
+
+
+@home_only
 def on_stop(data):
     root = find_root(data.get("cwd"))
     if root is None:
@@ -422,13 +457,8 @@ def on_stop(data):
     entries = load_settled(transcript, message)
 
     state = load_state(root)
-    bot = is_orca_bot(root)
-    if bot and not _is_home(entries, state.get(sid)):
-        return  # 상태에도 남기지 않는다. 스레드가 홈 세션의 줄기를 밀어내지 않게
     sess = state.pop(sid, {})
     state[sid] = sess  # 최근 사용한 세션을 뒤로 보내 오래된 것부터 지워지게 한다
-    if bot:
-        sess["home"] = True
 
     output = None
     try:
@@ -462,7 +492,7 @@ def on_stop(data):
                     # decision: block은 transcript에 오류로 남아 모델이 체크포인트에 오류라고 적는다
                     output = {"hookSpecificOutput": {
                         "hookEventName": "Stop",
-                        "additionalContext": checkpoint_reason(root, action == "checkpoint+clear", sid, bot),
+                        "additionalContext": checkpoint_reason(root, action == "checkpoint+clear", sid, is_orca_bot(root)),
                     }}
     finally:  # 커서를 못 남기면 다음 Stop마다 같은 턴이 다시 쌓이고 같은 오류가 반복된다
         _move_cursor(entries, sess)
@@ -487,6 +517,7 @@ def _move_cursor(entries, sess):
             return
 
 
+@home_only
 def on_session_end(data):
     """Esc로 끊긴 턴은 Stop이 없다. 바로 /clear 하면 여기서만 남길 수 있다."""
     root = find_root(data.get("cwd"))
@@ -495,8 +526,6 @@ def on_session_end(data):
     entries = load_transcript(data.get("transcript_path"))
     state = load_state(root)
     sid = data.get("session_id") or "?"
-    if is_orca_bot(root) and not _is_home(entries, state.get(sid)):
-        return
     sess = state.pop(sid, {})
     state[sid] = sess
     try:
@@ -704,29 +733,25 @@ def _entrypoint():
     return os.environ.get("CLAUDE_CODE_ENTRYPOINT")
 
 
+def in_bot_folder(path):
+    return Path.home().resolve() / ".orca" / "bots" in Path(path).resolve().parents
+
+
 def is_orca_bot(root):
     """Orca가 봇 폴더(~/.orca/bots/<id>)에서 띄운 대화. Orca 워커·일반 터미널은 해당하지 않는다."""
-    return _entrypoint() == "orca" and Path.home().resolve() / ".orca" / "bots" in root.parents
-
-
-def _is_home(entries, sess):
-    """홈 채팅인가. transcript의 마지막 이름으로 판단하고, 이름이 아직 없으면 지난 판단을 쓴다. 모르면 아니다."""
-    for e in reversed(entries):
-        if e.get("type") == "custom-title" and isinstance(e.get("customTitle"), str):
-            return e["customTitle"] == ORCA_HOME
-    return bool((sess or {}).get("home"))
+    return _entrypoint() == "orca" and in_bot_folder(root)
 
 
 def note_new_chat(root, data):
-    """홈 채팅이 new-chat을 실행하기 직전에 표식을 남긴다. 실행되면 이 대화는 끝나 Stop이 오지 않는다."""
+    """홈 채팅이 new-chat을 실행하기 직전에 표식을 남긴다. 실행되면 이 대화는 끝나 Stop이 오지 않는다.
+    hooks.json의 if 조건으로 이 명령일 때만 호출된다."""
     sid = data.get("session_id")
     command = (data.get("tool_input") or {}).get("command")
     if not (sid and isinstance(command, str) and NEW_CHAT_CMD.search(command) and is_orca_bot(root)):
         return
     if "--help" in command or "--bot" in command:  # 도움말, 다른 봇의 채팅
         return
-    if load_state(root).get(sid, {}).get("home"):
-        (root / DIR / NEW_CHAT).write_text(sid)
+    (root / DIR / NEW_CHAT).write_text(sid)  # home_only를 거쳐 왔으니 홈 채팅이다
 
 
 def bot_context(root, data, now):
@@ -874,12 +899,11 @@ def on_session_start(data):
         print(json.dumps(output, ensure_ascii=False))
 
 
+@home_only
 def on_precompact(data):
     """압축은 컨텍스트만 지우고 transcript는 남는다. 원본 위치만 적어 둔다."""
     root = find_root(data.get("cwd"))
     if root is None:
-        return
-    if is_orca_bot(root) and not load_state(root).get(data.get("session_id"), {}).get("home"):
         return
     now = datetime.now()
     append_log(root, (
@@ -888,6 +912,7 @@ def on_precompact(data):
     ), now)
 
 
+@home_only
 def on_pre_tool_use(data):
     root = find_root(data.get("cwd"))
     if root is not None and data.get("tool_name") == "Bash":
@@ -944,7 +969,18 @@ def cli_brief_path(cwd):
     return str(folder / "project-brief.md") if folder else HOME_REFUSAL
 
 
+BOT_INIT_NOTE = ("Orca 봇 폴더라 봇 모드로 동작합니다. 홈 채팅만 기록하고, 스레드·자동화 대화는 건드리지 않습니다. "
+                 "컨텍스트가 커지면 봇이 안내하니 '새로 시작해줘'라고 말하면 새 홈 채팅에서 이어집니다.")
+
+
 def cli_init(cwd):
+    message = _init(cwd)
+    if message != HOME_REFUSAL and in_bot_folder(_project_dir(cwd)):
+        message += "\n" + BOT_INIT_NOTE
+    return message
+
+
+def _init(cwd):
     target = _project_dir(cwd)
     folder = target / DIR
     if target == Path.home().resolve():
@@ -2535,6 +2571,35 @@ def test_bot_compact_restores_home_only():
         assert "체크포인트 본문표식" in ctx["hookSpecificOutput"]["additionalContext"]
         assert _capture(on_session_start, {"cwd": str(root), "source": "compact", "session_id": "slack1"}) is None
     _bot(run)
+
+
+
+def test_bot_home_is_remembered_without_rereading_title():
+    def run(root):
+        _titled(root, "home1", ORCA_HOME)
+        _stop(root, 47000, sid="home1", prompt="첫요청")
+        (root / "t-home1.jsonl").write_text("")  # 제목이 안 보여도 한 번 홈이면 홈이다
+        _stop(root, 47000, sid="home1", prompt="둘째요청")
+        assert "둘째요청" in _log_text(root) and load_state(root)["home1"]["home"]
+    _bot(run)
+
+
+def test_init_in_bot_folder_explains_bot_mode():
+    def run(home):
+        bot = home / ".orca" / "bots" / "b"
+        bot.mkdir(parents=True)
+        assert BOT_INIT_NOTE in cli_init(str(bot))
+        assert BOT_INIT_NOTE in cli_init(str(bot))  # 이미 켜져 있어도 알려 준다
+        assert BOT_INIT_NOTE not in cli_init(str(_project()))
+    _fake_home(run)
+
+
+def test_hooks_json_runs_bash_hook_only_for_new_chat():
+    """모든 Bash 호출마다 python을 띄우지 않는다. if 조건은 Claude Code 2.1.334에서 실측했다."""
+    hooks = json.loads((Path(__file__).resolve().parent.parent / "hooks" / "hooks.json").read_text())["hooks"]
+    by_matcher = {h["matcher"]: h["hooks"] for h in hooks["PreToolUse"]}
+    assert set(by_matcher) == {"Write", "Bash"} and "if" not in by_matcher["Write"][0]
+    assert by_matcher["Bash"][0]["if"] == "Bash(*bot new-chat*)"
 
 
 def selftest():

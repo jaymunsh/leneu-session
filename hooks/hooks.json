@@ -35,10 +35,21 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Write|Bash",
+        "matcher": "Write",
         "hooks": [
           {
             "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/session_hook.py\"",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "if": "Bash(*bot new-chat*)",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/session_hook.py\"",
             "timeout": 10
           }
