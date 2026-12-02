@@ -4,6 +4,8 @@
 
 **Experimental.** Checked with Orca 1.4.281 and Claude Code 2.1.334. If Orca changes, bot mode may stop working. In that case it stops recording; it doesn't post stray text into threads.
 
+Checked on a real bot on 2026-12-02: logging and checkpoints in the Home Chat, the new Home Chat picking up the work after "start fresh" (including one that started 3 minutes after `new-chat`), and chats other than the Home Chat left untouched. Restore after compaction hasn't been checked on a bot yet.
+
 ## Turning it on
 
 Run `/leneu-init` in the bot's chat, or turn it on from a terminal in the bot folder:
