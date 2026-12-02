@@ -79,7 +79,7 @@ It names "turning unresolved issues into apparent conclusions" as a typical dist
 
 > When a PreCompact hook exits 0 and doesn't block, Claude Code uses its stdout as instructions for the compaction summary. Keep that stdout under 10,000 characters per hook.
 
-leneu-session prints the checkpoint sections there, so a compaction that happens while nobody is watching still produces a summary in the checkpoint's shape. Checked with `/compact` on 2026-12-02: the summary came back with all eight sections.
+On 2026-12-02 a `/compact` test confirmed that printing the checkpoint sections there makes the summary follow them. leneu-session doesn't do this: whether it beats Claude Code's own summary hasn't been measured, so the hook prints nothing and only logs the compaction's size and idle time.
 
 ## 4. Measured on real sessions
 

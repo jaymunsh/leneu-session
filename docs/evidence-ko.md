@@ -81,7 +81,7 @@ English: [evidence.md](evidence.md)
 
 > When a PreCompact hook exits 0 and doesn't block, Claude Code uses its stdout as instructions for the compaction summary. Keep that stdout under 10,000 characters per hook.
 
-leneu-session은 여기에 체크포인트 항목을 출력합니다. 그래서 아무도 보지 않을 때 일어난 압축도 체크포인트 모양의 요약을 남깁니다. 2026-12-02에 `/compact`로 확인했고, 요약에 여덟 항목이 모두 나왔습니다.
+2026-12-02에 `/compact`로 시험해 보니, 여기에 체크포인트 항목을 출력하면 요약이 그 항목을 따랐습니다. 하지만 leneu-session은 이렇게 하지 않습니다. Claude Code 기본 요약보다 나은지 잰 적이 없어서, 훅은 아무것도 출력하지 않고 압축 시점의 크기와 방치 시간만 기록합니다.
 
 ## 4. 실제 세션에서 잰 값
 

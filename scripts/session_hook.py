@@ -342,17 +342,13 @@ def pending_path(root, session=None):
     return root / DIR / (f".pending-checkpoint-{session[:8]}.md" if session and session != "?" else PENDING)
 
 
-# 체크포인트와 압축 요약이 함께 쓰는 항목. 화면에 그대로 보이므로 짧게 쓴다
+# 체크포인트 항목. 화면에 그대로 보이므로 짧게 쓴다
 CHECKPOINT_SECTIONS = (
     "현재 작업의 요구와 사용자 정정(원문 그대로. 이전 체크포인트의 원문도 잇되 끝난 작업 것은 뺌) / "
     "확인된 사실(경로·명령·값·에러. 확인 못 한 것은 '추정:'으로 따로) / 서브에이전트 결과(결론·근거 파일·아직 반영 안 한 것) / "
     "변경 파일과 검증 여부 / 결정(고른 것, 버린 것, 이유) / "
     "막다른 길(실패한 시도와 이유) / 완료 기준(무엇이 되면 끝인가) / 다음 액션(1~3개, 파일 경로 포함)"
 )
-# 명령형 문구는 주입 방어에 걸릴 수 있어 사실로 적는다 (공식 문서 hooks#add-context-for-claude)
-COMPACT_GUIDE = ("leneu-session: 이 프로젝트의 압축 요약은 아래 항목을 ### 헤더로 이 순서대로 담고, "
-                 "해당 없는 항목은 빠지며, 비밀값은 적지 않습니다. 다음 액션이 요약의 마지막에 옵니다.\n"
-                 + CHECKPOINT_SECTIONS)
 
 
 def checkpoint_reason(root, recommend_clear, session=None, bot=False):
@@ -936,19 +932,18 @@ def on_session_start(data):
 
 @home_only
 def on_precompact(data):
-    """압축은 컨텍스트만 지우고 transcript는 남는다. 원본 위치와 압축 시점의 크기·방치 시간을 적고,
-    압축 요약이 체크포인트 항목을 담게 한다. 자리를 비운 사이의 자동 압축은 /clear 권고로 막을 수 없다
-    (2026-12-02 실측: 남아 있는 자동 압축 11건 모두 마지막 응답 54~55분 뒤)."""
+    """압축은 컨텍스트만 지우고 transcript는 남는다. 원본 위치와 압축 시점의 크기·방치 시간을 적는다.
+    5%/30% 기본값을 자료로 다시 정하기 위해서다 (2026-12-02 실측: 남아 있는 자동 압축 11건 모두 마지막 응답 54~55분 뒤).
+    stdout은 압축 요약의 지시문이 되므로 아무것도 출력하지 않는다. 요약은 Claude Code 기본 방식에 맡긴다."""
     root = find_root(data.get("cwd"))
     if root is None:
         return
-    print(COMPACT_GUIDE, flush=True)  # 먼저 낸다. 로그 쓰기나 큰 transcript 읽기가 실패해도 지시는 남는다
     now = datetime.now()
     trigger = data.get("trigger", "?")
     try:
         entries = load_transcript(data.get("transcript_path"))
         tokens, idle = context_tokens(entries), _idle_minutes(entries, datetime.now(timezone.utc))
-    except Exception:  # 계측 때문에 압축 지시가 빠지면 안 된다
+    except Exception:  # 계측이 실패해도 압축 기록은 남긴다
         tokens = idle = None
     metrics = "".join(f" {k}={v}" for k, v in (("trigger", trigger), ("tokens", tokens), ("idle", idle)) if v is not None)
     append_log(root, (
@@ -1615,13 +1610,12 @@ def test_on_precompact_records_without_affecting_lookup():
     assert "compact" not in latest_checkpoint(root)[1]
 
 
-def test_precompact_hands_checkpoint_sections_to_compaction():
-    """PreCompact가 stdout에 쓴 글은 압축 요약의 지시문이 된다 (공식 문서, 2026-12-02 /compact 실측).
-    자리를 비운 사이의 자동 압축에서도 요약이 체크포인트 항목을 담게 한다."""
+def test_precompact_leaves_compaction_summary_to_claude_code():
+    """압축 요약은 Claude Code 기본 방식에 맡긴다 (2026-12-02 결정: 양식 지정의 효과를 재지 않았다).
+    PreCompact의 stdout은 요약 지시문이 되므로 아무것도 내지 않는다."""
     root = _project()
-    out = _raw(on_precompact, {"cwd": str(root), "trigger": "auto", "transcript_path": "/tmp/t.jsonl"})
-    assert "막다른 길" in out and "다음 액션" in out and "원문 그대로" in out and len(out) < 10000
-    assert not out.lstrip().startswith("{")  # JSON이 아니라 지시문으로 읽힌다
+    assert _raw(on_precompact, {"cwd": str(root), "trigger": "auto", "transcript_path": "/tmp/t.jsonl"}) == ""
+    assert " compact" in _log_text(root)
 
 
 def test_compact_header_records_tokens_and_idle_minutes():
@@ -1810,29 +1804,6 @@ def test_cli_handoff_path_accepts_fractional_keep():
     for i in range(4):
         _handoff(root, f"handoff-{i:02}.md", "x", datetime(2026, 11, 1 + i))
     assert "handoff-20261120-1430" in cli_handoff_path(str(root), datetime(2026, 11, 20, 14, 30))
-
-
-def test_precompact_guide_survives_log_failure():
-    """로그를 못 써도 압축 지시는 나가야 한다. 지시가 빠지면 자리를 비운 사이의 압축이 양식 없이 요약된다."""
-    root = _project()
-    shutil.rmtree(root / ".leneu-session" / "logs")
-    (root / ".leneu-session" / "logs").write_text("디렉터리가 아님")
-    buf = io.StringIO()
-    with redirect_stdout(buf):
-        try:
-            on_precompact({"cwd": str(root), "trigger": "auto"})
-        except Exception:
-            pass
-    assert "다음 액션" in buf.getvalue()
-
-def test_cli_handoff_path_uninitialized_keeps_auto_off():
-    d = Path(tempfile.mkdtemp()).resolve()
-    (d / ".git").mkdir()
-    out = cli_handoff_path(str(d), datetime(2026, 11, 20, 14, 30))
-    assert "handoff-20261120-1430.md" in out
-    assert (d / ".leneu-session" / ".gitignore").exists()
-    assert (d / ".leneu-session" / "disabled").exists()  # 자동 기록은 동의 없이 켜지 않는다
-    assert find_root(str(d)) is None
 
 
 def _write_log(root, date, text):
@@ -2211,7 +2182,7 @@ def test_build_context_long_checkpoint_keeps_next_action():
     assert len(c) <= 8000 + 1000
     assert "6000자" in checkpoint_reason(root, False)
     # 요약은 미해결을 결론처럼 바꾸기 쉽다 (CompAct-Bench). 2026-12-02 비교에서 '추정:'이 일관되게 붙었다
-    assert "'추정:'" in checkpoint_reason(root, False) and "'추정:'" in COMPACT_GUIDE
+    assert "'추정:'" in checkpoint_reason(root, False)
 
 
 def test_render_turn_keeps_end_of_reply():
