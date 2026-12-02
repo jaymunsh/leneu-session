@@ -225,7 +225,8 @@ def _queued_prompt(entry):
 
 
 def waiting_on(tasks):
-    """Stop 입력의 background_tasks 중 끝나기를 기다릴 서브에이전트가 있는가 (Claude Code 2.1.145+, 2026-12-02 실측).
+    """Stop 입력의 background_tasks 중 끝나기를 기다릴 서브에이전트가 있는가 (필드는 2.1.145+, 2026-12-02 실측.
+    플러그인 최소 버전은 Stop additionalContext 때문에 2.1.163).
     키가 없으면 기다리지 않는다. MAX_DEFER를 넘겼을 때와 같은 결과다."""
     return any(isinstance(t, dict) and t.get("type") not in NO_WAIT_TASKS and t.get("status") not in DONE_STATUSES
                for t in tasks or [])
@@ -941,6 +942,7 @@ def on_precompact(data):
     root = find_root(data.get("cwd"))
     if root is None:
         return
+    print(COMPACT_GUIDE, flush=True)  # 먼저 낸다. 로그 쓰기나 큰 transcript 읽기가 실패해도 지시는 남는다
     now = datetime.now()
     trigger = data.get("trigger", "?")
     try:
@@ -953,7 +955,6 @@ def on_precompact(data):
         f"\n## {now:%Y-%m-%d %H:%M} compact{metrics}\n"
         f"**메모:** 컨텍스트 압축({trigger}). 압축 전 원본: {data.get('transcript_path', '?')}\n"
     ), now)
-    print(COMPACT_GUIDE)
 
 
 def _idle_minutes(entries, now_utc):
@@ -1064,7 +1065,7 @@ def cli_handoff_path(cwd, now, session=None):
         return HOME_REFUSAL
     handoffs = folder / "handoffs"
     handoffs.mkdir(exist_ok=True)
-    keep = load_config(folder.parent)["keep_handoffs"]  # 0(기본)이면 지우지 않는다
+    keep = int(load_config(folder.parent)["keep_handoffs"])  # 0(기본)이면 지우지 않는다
     old = sorted(handoffs.glob("handoff-*.md"), key=lambda p: p.stat().st_mtime, reverse=True)[keep - 1:] if keep else []
     for p in old:
         p.unlink()
@@ -1802,6 +1803,27 @@ def test_cli_handoff_path_prunes_to_make_room():
     left = {p.name for p in (root / ".leneu-session/handoffs").iterdir()}
     assert len(left) == 9 and "handoff-11.md" in left and "handoff-00.md" not in left
 
+
+def test_cli_handoff_path_accepts_fractional_keep():
+    root = _project()
+    (root / ".leneu-session" / "config.json").write_text('{"keep_handoffs": 2.5}')
+    for i in range(4):
+        _handoff(root, f"handoff-{i:02}.md", "x", datetime(2026, 11, 1 + i))
+    assert "handoff-20261120-1430" in cli_handoff_path(str(root), datetime(2026, 11, 20, 14, 30))
+
+
+def test_precompact_guide_survives_log_failure():
+    """로그를 못 써도 압축 지시는 나가야 한다. 지시가 빠지면 자리를 비운 사이의 압축이 양식 없이 요약된다."""
+    root = _project()
+    shutil.rmtree(root / ".leneu-session" / "logs")
+    (root / ".leneu-session" / "logs").write_text("디렉터리가 아님")
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        try:
+            on_precompact({"cwd": str(root), "trigger": "auto"})
+        except Exception:
+            pass
+    assert "다음 액션" in buf.getvalue()
 
 def test_cli_handoff_path_uninitialized_keeps_auto_off():
     d = Path(tempfile.mkdtemp()).resolve()
