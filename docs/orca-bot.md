@@ -36,4 +36,4 @@ Turned on in a bot folder (`~/.orca/bots/<bot>`), it runs in bot mode with no ex
 ## Known limits
 
 - If the bot runs `new-chat` before finishing its first turn, the chat isn't known to be the Home Chat yet, and the new chat doesn't pick up the work.
-- If a thread chat with no name yet starts within 2 minutes of the marker and before the new Home Chat, it may get the checkpoint. The measured gap was 6 seconds.
+- If the new Home Chat's name (`Home`) doesn't appear in its transcript within 2 seconds of starting, it doesn't pick up the work. Injecting into a chat of unknown name could let a thread take over the Home Chat's work and post it outside, so missing the handover is the safer failure.
