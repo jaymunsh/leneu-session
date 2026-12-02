@@ -34,6 +34,7 @@ FLUSH_WAIT = 2.0
 HEADER = re.compile(r"^## (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) (turn|checkpoint|compact)\b.*$", re.M)
 USAGE_KEYS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
 EDIT_TOOLS = {"Edit", "Write", "NotebookEdit", "MultiEdit"}
+AGENT_TOOLS = {"Agent", "Task"}  # Task는 예전 이름
 SYSTEM_TAG = re.compile(
     r"<(system-reminder|task-notification|command-[a-z-]+|local-command-[a-z-]+)>.*?</\1>", re.S
 )
@@ -232,6 +233,25 @@ def waiting_on(tasks):
                for t in tasks or [])
 
 
+def _delegation(tool_input):
+    """서브에이전트에 맡긴 일: 종류(모델)와 짧은 설명. 전체 지시문은 원본 기록의 subagents/에 있다."""
+    kind = tool_input.get("subagent_type")
+    kind = kind if isinstance(kind, str) and kind else "general-purpose"
+    picked = "/".join(v for v in (tool_input.get("model"), tool_input.get("effort")) if isinstance(v, str) and v)
+    desc = tool_input.get("description")
+    return (f"{kind}({picked})" if picked else kind) + (f" {desc}" if isinstance(desc, str) and desc else "")
+
+
+def _model_tag(entry):
+    """응답한 모델과 추론 수준. 세션 중에도 바뀐다 (2026-12-02 실측: 응답마다 message.model과 effort)."""
+    model = _message(entry).get("model")
+    if not isinstance(model, str) or not model or model.startswith("<"):  # <synthetic> 오류 메시지
+        return None
+    effort = entry.get("effort")
+    model = model.removeprefix("claude-")
+    return f"{model}/{effort}" if isinstance(effort, str) and effort else model
+
+
 def parse_turns(entries):
     """사람이 보낸 요청마다 턴 하나. 시스템이 끼워 넣은 user 항목은 턴이 아니다."""
     turns = []
@@ -245,9 +265,10 @@ def parse_turns(entries):
                 continue
             prompt, command = _prompt(_text(content) if queued is None else queued)
             if prompt and not prompt.startswith("[Request interrupted"):
-                turns.append({"prompt": prompt, "reply": "", "tools": [], "files": [], "command": command})
+                turns.append({"prompt": prompt, "reply": "", "tools": [], "files": [], "agents": [], "command": command})
         elif e.get("type") == "assistant" and turns:
             turn = turns[-1]
+            turn["model"] = _model_tag(e) or turn.get("model")
             for b in content if isinstance(content, list) else []:
                 if not isinstance(b, dict):
                     continue
@@ -260,6 +281,8 @@ def parse_turns(entries):
                     path = tool_input.get("file_path") if isinstance(tool_input, dict) else None
                     if name in EDIT_TOOLS and isinstance(path, str) and path not in turn["files"]:
                         turn["files"].append(path)
+                    if name in AGENT_TOOLS and isinstance(tool_input, dict):
+                        turn["agents"].append(_delegation(tool_input))
     # /clear 같은 로컬 명령은 응답이 없다. 마지막 항목은 응답이 아직 안 쓰였을 수 있어 남긴다
     return [t for t in turns[:-1] if not t["command"] or t["reply"] or t["tools"]] + turns[-1:]
 
@@ -301,7 +324,8 @@ def render_turn(turn, now, secure=None, session=None):
     prompt, a = redact(turn["prompt"], secure)
     reply, b = redact(turn["reply"], secure)
     files, c = redact(", ".join(turn["files"]), secure)
-    tag = f" session={session[:8]}" if session else ""
+    agents, d = redact(" · ".join(_clip(a, 80) for a in dict.fromkeys(turn.get("agents", []))), secure)
+    tag = (f" session={session[:8]}" if session else "") + (f" model={turn['model']}" if turn.get("model") else "")
     lines = ["", f"## {now:%Y-%m-%d %H:%M} turn{tag}", f"**요청:** {_clip(prompt, 400)}"]
     if reply:
         lines.append(f"**결과:** {_clip(reply, 600, tail=True)}")  # 결론은 끝에 있다
@@ -309,8 +333,10 @@ def render_turn(turn, now, secure=None, session=None):
         lines.append("**변경:** " + files)
     if turn["tools"]:
         lines.append("**도구:** " + ", ".join(dict.fromkeys(turn["tools"])))
-    if secure and a + b + c:
-        lines.append(f"**보안:** {a + b + c}건 가림")
+    if agents:
+        lines.append("**위임:** " + _clip(agents, 400))
+    if secure and a + b + c + d:
+        lines.append(f"**보안:** {a + b + c + d}건 가림")
     return "\n".join(lines) + "\n"
 
 
@@ -1285,6 +1311,30 @@ def test_parse_turns_records_every_turn():
     assert [t["prompt"] for t in turns] == ["첫 요청", "둘째 요청"]
     assert turns[0]["reply"] == "첫 답" and turns[1]["files"] == ["a.py"]
     assert turns[1]["tools"] == ["Edit", "Bash"]
+
+
+def test_parse_turns_records_delegations():
+    turns = parse_turns([_user("조사해줘"), _assistant("맡김", tools=[
+        ("Agent", {"description": "논문 조사", "subagent_type": "general-purpose", "model": "fable", "prompt": "긴 지시"}),
+        ("Task", {"description": "훅 확인", "effort": "high"}), ("Agent", "깨진 입력")])])
+    assert turns[0]["agents"] == ["general-purpose(fable) 논문 조사", "general-purpose(high) 훅 확인"]
+    out = render_turn(turns[0], datetime(2026, 12, 2, 15, 0))
+    assert "**위임:** general-purpose(fable) 논문 조사 · general-purpose(high) 훅 확인" in out and "긴 지시" not in out
+    assert "**위임:**" not in render_turn({**turns[0], "agents": []}, datetime(2026, 12, 2, 15, 0))
+
+
+def test_parse_turns_records_model_and_effort():
+    a = _assistant("첫 답", effort="medium")
+    a["message"]["model"] = "claude-opus-5-5"
+    b = _assistant("둘째 답", effort="high")
+    b["message"]["model"] = "claude-fable-5-2"
+    err = _assistant("오류")
+    err["message"]["model"] = "<synthetic>"
+    turns = parse_turns([_user("하나"), a, _user("둘"), b, err, _user("셋"), _assistant("모름")])
+    assert [t.get("model") for t in turns] == ["opus-5-5/medium", "fable-5-2/high", None]
+    out = render_turn(turns[1], datetime(2026, 12, 2, 15, 0), session="6f74a221-x")
+    assert out.lstrip().startswith("## 2026-12-02 15:00 turn session=6f74a221 model=fable-5-2/high\n"), out
+    assert _tag(out.lstrip()) == "6f74a221" and HEADER.search(out)
 
 
 def test_parse_turns_ignores_system_entries():

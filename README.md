@@ -14,7 +14,7 @@ Long tasks outlive a single context window. Waiting for auto-compact means summa
 .                                  any short input, and work continues
 ```
 
-> **Status: 0.5.1, early.** The hooks, checkpoints and resume logic are covered by a self-test. The full interactive flow (checkpoint, `/clear`, `.`, `/compact`, interrupt) has been run in a real session in the default permission mode, but not yet in auto mode or over a long real-world trial. Please report anything odd.
+> **Status: 0.5.2, early.** The hooks, checkpoints and resume logic are covered by a self-test. The full interactive flow (checkpoint, `/clear`, `.`, `/compact`, interrupt) has been run in a real session in the default permission mode, but not yet in auto mode or over a long real-world trial. Please report anything odd.
 
 ## Contents
 
@@ -232,14 +232,15 @@ Nothing until you run a command that needs it.
 └── .pending-checkpoint-<session>.md  # brief stop for a checkpoint on its way to the log, one per session
 ```
 
-A log looks like this, with its labels in Korean (`요청` request, `결과` result, `변경` changed, `도구` tools):
+A log looks like this, with its labels in Korean (`요청` request, `결과` result, `변경` changed, `도구` tools, `위임` delegated):
 
 ```markdown
-## 2026-11-09 14:02 turn
+## 2026-11-09 14:02 turn session=6f74a221 model=opus-5-5/medium
 **요청:** Fix the bug in add()
 **결과:** Changed the subtraction to addition. Tests pass.
 **변경:** /path/to/calc.py
-**도구:** Read, Edit, Bash
+**도구:** Read, Agent, Edit, Bash
+**위임:** Explore Find where add() is called
 
 ## 2026-11-09 14:15 checkpoint tokens=147000 session=6f74a221
 **원본:** /path/to/transcript.jsonl
@@ -247,7 +248,7 @@ A log looks like this, with its labels in Korean (`요청` request, `결과` res
 1. ...
 ```
 
-Logs split by day and are never rewritten. Each turn keeps up to 400 characters of the request and the last 600 of the result, because conclusions come at the end. The `**원본:**` line points to the full transcript if you need more.
+Logs split by day and are never rewritten. Each turn keeps up to 400 characters of the request and the last 600 of the result, because conclusions come at the end. The header names the model and reasoning effort of the turn's last reply. A `**위임:**` line lists each subagent's type and short description, not its full prompt. The `**원본:**` line points to the full transcript if you need more.
 
 ## How it works
 
