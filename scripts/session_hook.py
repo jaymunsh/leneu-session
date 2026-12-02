@@ -62,7 +62,7 @@ NOTIFIED = re.compile(r"<task-notification>.*?<tool-use-id>(.*?)</tool-use-id>",
 # Orca 봇: 홈 채팅만 기록한다. 스레드·자동화 대화의 마지막 답은 Slack 등 바깥에 그대로 올라간다
 ORCA_HOME = "Home"  # Orca가 홈 채팅에 붙이는 이름. 자동화는 Tidy-up 등, 스레드는 스레드 제목 (Orca 1.4.281 확인)
 NEW_CHAT = ".new-chat"  # 홈 채팅이 new-chat을 실행하며 남기는 표식. 다음 새 홈 채팅이 이 세션을 잇는다
-NEW_CHAT_WINDOW = 120  # 실측: new-chat 실행 6초 뒤 새 채팅의 SessionStart가 왔다
+NEW_CHAT_WINDOW = 24 * 3600  # 새 홈 채팅은 첫 메시지가 와야 시작된다 (2026-12-02 실측 3분 14초). 이름으로 거르므로 넉넉해도 된다
 NEW_CHAT_CMD = re.compile(r"\bbot\s+new-chat\b")
 TITLE_WAIT = 2.0  # 새 채팅의 SessionStart 때 이름이 아직 디스크에 없을 수 있어 잠깐 기다린다. 끝내 없으면 넣지 않는다
 TITLE_LINES = 50  # 실제 봇 기록 40개 모두 이름이 첫 줄이었다 (Orca 1.4.281)
@@ -780,7 +780,7 @@ def bot_context(root, data, now):
     marker = root / DIR / NEW_CHAT
     if source != "startup" or not marker.exists():
         return None
-    if time.time() - marker.stat().st_mtime > NEW_CHAT_WINDOW:  # new-chat이 실패했거나 오래전 것
+    if time.time() - marker.stat().st_mtime > NEW_CHAT_WINDOW:  # 하루 넘게 안 열렸으면 new-chat이 실패한 것이다
         marker.unlink()
         return None
     # 이름을 확인하지 못하면 넣지 않는다. 스레드가 홈의 작업을 이어받아 Slack에 올리는 것보다 이어받지 못하는 쪽이 낫다.
@@ -2591,6 +2591,20 @@ def test_bot_startup_without_new_chat_and_stale_marker_inject_nothing():
         assert _capture(on_session_start, start) is None and not marker.exists()
     _bot(run)
 
+
+def test_bot_new_home_chat_starting_minutes_later_still_resumes():
+    """새 홈 채팅은 new-chat 직후가 아니라 첫 메시지가 올 때 시작한다 (실측 3분 14초 뒤)."""
+    def run(root):
+        _write_log(root, "2026-11-09", CKPT)
+        marker = root / ".leneu-session" / NEW_CHAT
+        marker.write_text("home1")
+        old = time.time() - 600
+        os.utime(marker, (old, old))
+        _titled(root, "home2", ORCA_HOME)
+        out = _capture(on_session_start, {"cwd": str(root), "source": "startup", "session_id": "home2",
+                                          "transcript_path": str(root / "t-home2.jsonl")})
+        assert "체크포인트 본문표식" in out["hookSpecificOutput"]["additionalContext"] and not marker.exists()
+    _bot(run)
 
 def test_bot_compact_restores_home_only():
     def run(root):

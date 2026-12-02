@@ -24,7 +24,7 @@ Turned on in a bot folder (`~/.orca/bots/<bot>`), it runs in bot mode with no ex
 | Restore after compaction | Yes | Yes | No |
 
 - **Only the Home Chat is recorded.** A chat woken by a Slack, GitHub or Linear thread or by an automation posts its last reply outside as is. So that chat gets no logging, no checkpoint requests and no notices.
-- **Say "start fresh" instead of `/clear`.** Nobody types `/clear` in a bot chat. When you ask, the bot runs `orca bot new-chat`, and a new Home Chat that opens within 2 minutes gets the latest checkpoint and carries on without asking first.
+- **Say "start fresh" instead of `/clear`.** Nobody types `/clear` in a bot chat. When you ask, the bot runs `orca bot new-chat`. The new Home Chat starts when you send your next message, even just `.`, and it gets the latest checkpoint and carries on without asking first. After 24 hours it no longer picks up the work.
 - A Home Chat opened any other way, such as by an Orca restart, receives nothing.
 
 ## How it tells them apart
@@ -36,4 +36,4 @@ Turned on in a bot folder (`~/.orca/bots/<bot>`), it runs in bot mode with no ex
 ## Known limits
 
 - If the bot runs `new-chat` before finishing its first turn, the chat isn't known to be the Home Chat yet, and the new chat doesn't pick up the work.
-- If the new Home Chat's name (`Home`) doesn't appear in its transcript within 2 seconds of starting, it doesn't pick up the work. Injecting into a chat of unknown name could let a thread take over the Home Chat's work and post it outside, so missing the handover is the safer failure.
+- If the new Home Chat's name (`Home`) doesn't appear in its transcript within 2 seconds of starting, it doesn't pick up the work. In the live test it was already on the first line at start. Injecting into a chat of unknown name could let a thread take over the Home Chat's work and post it outside, so missing the handover is the safer failure.
