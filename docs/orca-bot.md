@@ -31,9 +31,10 @@ Turned on in a bot folder (`~/.orca/bots/<bot>`), it runs in bot mode with no ex
 
 - **Bot mode:** `CLAUDE_CODE_ENTRYPOINT=orca` and a folder under `~/.orca/bots/`. Orca workers running in ordinary projects don't count.
 - **Home Chat:** the chat name Orca writes into the transcript is `Home`. Automation chats get other names, such as `Tidy-up` or `Look around`. A chat with no name yet isn't treated as the Home Chat.
+- **A new Home Chat starting:** its transcript file doesn't exist yet at that point, so the hook checks whether the chat's Orca id (`ORCA_AGENT_SESSION_ID`) is the Home Chat id that `orca bot chats` reports. It asks only when a `new-chat` marker is waiting.
 - **Spotting `new-chat`:** the PreToolUse hook runs only for this command, through the condition `Bash(*bot new-chat*)`. Other Bash calls don't start the script.
 
 ## Known limits
 
 - If the bot runs `new-chat` before finishing its first turn, the chat isn't known to be the Home Chat yet, and the new chat doesn't pick up the work.
-- If the new Home Chat's name (`Home`) doesn't appear in its transcript within 2 seconds of starting, it doesn't pick up the work. In the live test it was already on the first line at start. Injecting into a chat of unknown name could let a thread take over the Home Chat's work and post it outside, so missing the handover is the safer failure.
+- If the Orca CLI doesn't answer when the new Home Chat starts, it doesn't pick up the work. Injecting into a chat that might not be the Home Chat could let a thread take over the Home Chat's work and post it outside, so missing the handover is the safer failure.

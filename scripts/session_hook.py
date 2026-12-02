@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -64,7 +65,6 @@ ORCA_HOME = "Home"  # Orca가 홈 채팅에 붙이는 이름. 자동화는 Tidy-
 NEW_CHAT = ".new-chat"  # 홈 채팅이 new-chat을 실행하며 남기는 표식. 다음 새 홈 채팅이 이 세션을 잇는다
 NEW_CHAT_WINDOW = 24 * 3600  # 새 홈 채팅은 첫 메시지가 와야 시작된다 (2026-12-02 실측 3분 14초). 이름으로 거르므로 넉넉해도 된다
 NEW_CHAT_CMD = re.compile(r"\bbot\s+new-chat\b")
-TITLE_WAIT = 2.0  # 새 채팅의 SessionStart 때 이름이 아직 디스크에 없을 수 있어 잠깐 기다린다. 끝내 없으면 넣지 않는다
 TITLE_LINES = 50  # 실제 봇 기록 40개 모두 이름이 첫 줄이었다 (Orca 1.4.281)
 
 
@@ -439,25 +439,35 @@ def _bot_home(root, data):
     return True
 
 
-def _title(path, wait=0.0):
+def _title(path):
     """Orca가 대화 기록 맨 앞에 쓰는 대화 이름. 봇 기록은 100MB를 넘기도 해 앞부분만 읽는다.
     ponytail: 이름이 TITLE_LINES 뒤에 붙는 대화는 홈으로 못 알아본다. 그런 Orca 버전이 나오면 끝까지 읽는다."""
-    deadline = time.monotonic() + wait
-    while True:
-        try:
-            with open(path, errors="replace") as f:
-                for _, line in zip(range(TITLE_LINES), f):
-                    try:
-                        e = json.loads(line)
-                    except ValueError:
-                        continue
-                    if isinstance(e, dict) and e.get("type") == "custom-title" and isinstance(e.get("customTitle"), str):
-                        return e["customTitle"]
-        except (OSError, TypeError):
-            pass
-        if time.monotonic() >= deadline:
-            return None
-        time.sleep(0.1)
+    try:
+        with open(path, errors="replace") as f:
+            for _, line in zip(range(TITLE_LINES), f):
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(e, dict) and e.get("type") == "custom-title" and isinstance(e.get("customTitle"), str):
+                    return e["customTitle"]
+    except (OSError, TypeError):
+        pass
+    return None
+
+
+def _orca_home_now(root):
+    """SessionStart에는 대화 기록 파일이 아직 없다. 훅이 끝난 뒤에 생긴다 (2026-12-02 실측).
+    그래서 이 대화의 Orca id(ORCA_AGENT_SESSION_ID)가 봇의 홈 채팅 id인지 Orca에 묻는다. 모르면 아니다."""
+    me = os.environ.get("ORCA_AGENT_SESSION_ID")
+    try:
+        bot = json.loads((root / "bot.json").read_text())["id"]
+        out = subprocess.run([os.environ.get("ORCA_CLI_COMMAND") or "orca", "bot", "chats", "--bot", bot, "--json"],
+                             capture_output=True, text=True, timeout=5)
+        chats = json.loads(out.stdout)["result"]["chats"]
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return False
+    return bool(me) and any(isinstance(c, dict) and c.get("id") == me and c.get("home") for c in chats)
 
 
 @home_only
@@ -783,9 +793,9 @@ def bot_context(root, data, now):
     if time.time() - marker.stat().st_mtime > NEW_CHAT_WINDOW:  # 하루 넘게 안 열렸으면 new-chat이 실패한 것이다
         marker.unlink()
         return None
-    # 이름을 확인하지 못하면 넣지 않는다. 스레드가 홈의 작업을 이어받아 Slack에 올리는 것보다 이어받지 못하는 쪽이 낫다.
+    # 홈 채팅인지 확인하지 못하면 넣지 않는다. 스레드가 홈의 작업을 이어받아 Slack에 올리는 것보다 이어받지 못하는 쪽이 낫다.
     # 표식은 남겨 뒤이어 열리는 진짜 홈 채팅이 가져가게 한다
-    if _title(data.get("transcript_path"), TITLE_WAIT) != ORCA_HOME:
+    if not _orca_home_now(root):
         return None
     try:
         closed = marker.read_text().strip()
@@ -2549,6 +2559,24 @@ def test_bot_thread_and_automation_are_left_alone():
     _bot(run)
 
 
+def _start(root, sid, home):
+    """봇 폴더에서 Orca가 sid 대화를 시작한다. 가짜 orca CLI는 home을 홈 채팅 id로 알려 준다."""
+    (root / "bot.json").write_text(json.dumps({"id": "b"}))
+    (root / "chats.json").write_text(json.dumps({"ok": True, "result": {"chats": [{"id": home, "home": True},
+                                                                               {"id": "slack-old", "home": False}]}}))
+    cli = root / "fake-orca"
+    cli.write_text(f"#!/bin/sh\ncat '{root / 'chats.json'}'\n")
+    cli.chmod(0o755)
+    old = {k: os.environ.get(k) for k in ("ORCA_CLI_COMMAND", "ORCA_AGENT_SESSION_ID")}
+    os.environ.update(ORCA_CLI_COMMAND=str(cli), ORCA_AGENT_SESSION_ID=sid)
+    try:
+        return _capture(on_session_start, {"cwd": str(root), "source": "startup", "session_id": sid,
+                                           "transcript_path": str(root / f"t-{sid}.jsonl")})
+    finally:
+        for k, v in old.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+
+
 def test_bot_new_chat_resumes_home_without_asking():
     def run(root):
         _titled(root, "home1", ORCA_HOME)
@@ -2558,37 +2586,43 @@ def test_bot_new_chat_resumes_home_without_asking():
         _new_chat(root, "home1", "orca bot new-chat --help")
         assert not (root / ".leneu-session" / NEW_CHAT).exists()  # 도움말은 표식이 아니다
         _new_chat(root, "home1")
-        # 바로 뒤에 깨어난 스레드는 이미 이름이 있어 표식을 가져가지 않는다
-        _titled(root, "slack1", "배포 문의 스레드")
-        thread = {"cwd": str(root), "source": "startup", "session_id": "slack1",
-                  "transcript_path": str(root / "t-slack1.jsonl")}
-        assert _capture(on_session_start, thread) is None
-        # 이름이 아직 없는 대화도 가져가지 않는다. 나중에 스레드 이름이 붙으면 기록도 하지 않는다
-        fresh = dict(thread, session_id="slack2", transcript_path=str(root / "t-slack2.jsonl"))
-        assert _capture(on_session_start, fresh) is None and "slack2" not in load_state(root)
+        # 바로 뒤에 깨어난 스레드나 제목 짓는 대화는 Orca가 홈이 아니라고 하니 표식을 가져가지 않는다
+        assert _start(root, "slack2", home="home2") is None and "slack2" not in load_state(root)
         _titled(root, "slack2", "새 스레드")
         assert _stop(root, 400000, sid="slack2", prompt="스레드요청") is None and "스레드요청" not in _log_text(root)
-        _titled(root, "home2", ORCA_HOME)
-        out = _capture(on_session_start, dict(thread, session_id="home2", transcript_path=str(root / "t-home2.jsonl")))
+        out = _start(root, "home2", home="home2")
         ctx = out["hookSpecificOutput"]["additionalContext"]
         assert "홈다음표식" in ctx and "바로 이어서" in ctx and "물어" not in ctx and "다른 터미널" not in ctx
         assert load_state(root)["home2"] == {"from": "home1", "home": True}
-        _titled(root, "home3", ORCA_HOME)
-        again = dict(thread, session_id="home3", transcript_path=str(root / "t-home3.jsonl"))
-        assert _capture(on_session_start, again) is None  # 표식은 한 번만 쓴다
+        assert _start(root, "home3", home="home3") is None  # 표식은 한 번만 쓴다
+    _bot(run)
+
+
+def test_bot_startup_fails_closed_when_orca_cannot_answer():
+    def run(root):
+        _write_log(root, "2026-11-09", CKPT)
+        marker = root / ".leneu-session" / NEW_CHAT
+        marker.write_text("home1")
+        (root / "chats.json").write_text("")
+        old = os.environ.get("ORCA_CLI_COMMAND")
+        os.environ["ORCA_CLI_COMMAND"] = str(root / "없는-orca")
+        try:
+            assert _capture(on_session_start, {"cwd": str(root), "source": "startup", "session_id": "x"}) is None
+        finally:
+            os.environ.pop("ORCA_CLI_COMMAND") if old is None else os.environ.__setitem__("ORCA_CLI_COMMAND", old)
+        assert marker.exists()  # 진짜 홈 채팅 몫으로 남긴다
     _bot(run)
 
 
 def test_bot_startup_without_new_chat_and_stale_marker_inject_nothing():
     def run(root):
         _write_log(root, "2026-11-09", CKPT)
-        start = {"cwd": str(root), "source": "startup", "session_id": "x"}
-        assert _capture(on_session_start, start) is None
+        assert _start(root, "x", home="x") is None
         marker = root / ".leneu-session" / NEW_CHAT
         marker.write_text("home1")
         old = time.time() - NEW_CHAT_WINDOW - 5
         os.utime(marker, (old, old))
-        assert _capture(on_session_start, start) is None and not marker.exists()
+        assert _start(root, "x", home="x") is None and not marker.exists()
     _bot(run)
 
 
@@ -2600,11 +2634,10 @@ def test_bot_new_home_chat_starting_minutes_later_still_resumes():
         marker.write_text("home1")
         old = time.time() - 600
         os.utime(marker, (old, old))
-        _titled(root, "home2", ORCA_HOME)
-        out = _capture(on_session_start, {"cwd": str(root), "source": "startup", "session_id": "home2",
-                                          "transcript_path": str(root / "t-home2.jsonl")})
+        out = _start(root, "home2", home="home2")
         assert "체크포인트 본문표식" in out["hookSpecificOutput"]["additionalContext"] and not marker.exists()
     _bot(run)
+
 
 def test_bot_compact_restores_home_only():
     def run(root):
@@ -2648,7 +2681,6 @@ def test_hooks_json_runs_bash_hook_only_for_new_chat():
 
 def selftest():
     os.environ["CLAUDE_CODE_ENTRYPOINT"] = "cli"  # 어디서 돌려도 대화형 기준으로 검사한다
-    globals()["TITLE_WAIT"] = 0.2
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0
     for t in tests:
