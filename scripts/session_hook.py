@@ -14,21 +14,23 @@ import tempfile
 import threading
 import time
 from contextlib import redirect_stdout
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from fnmatch import fnmatch
 from pathlib import Path
 
 
 DIR = ".leneu-session"
-DEFAULTS = {"context_window": 1000000, "clear_recommend_pct": 30, "checkpoint_every_pct": 5, "keep_log_days": 0}
+DEFAULTS = {"context_window": 1000000, "clear_recommend_pct": 30, "checkpoint_every_pct": 5, "keep_log_days": 0, "keep_handoffs": 0}
 MAX_SESSIONS = 20
 MAX_DEFER = 8  # 완료 알림이 끝내 안 오는 작업을 이 횟수의 Stop까지만 기다린다
 PENDING = ".pending-checkpoint.md"  # 세션을 모를 때(예전 버전, 테스트) 쓰는 이름
 PENDING_OF = re.compile(r"^\.pending-checkpoint-([\w-]{1,8})\.md$")
 MAX_INJECT = 8000
+# additionalContext가 10,000자를 넘으면 파일로 빠지고 앞 2,000자만 전달된다 (공식 문서, 2026-12-02 실측). 안내문까지 합쳐 이 안에 둔다
+CONTEXT_CAP = 9500
+MAX_OTHERS = 5  # 다른 터미널 작업은 최근 것만 알린다
 TURNS_ROOM = 2000
 FLUSH_WAIT = 2.0
-MAX_HANDOFFS = 10
 HEADER = re.compile(r"^## (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) (turn|checkpoint|compact)\b.*$", re.M)
 USAGE_KEYS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
 EDIT_TOOLS = {"Edit", "Write", "NotebookEdit", "MultiEdit"}
@@ -57,9 +59,9 @@ SECURE_RULES = [
     (re.compile(r"(?<![\w/.-])(?=[\w-]*[a-z])(?=[\w-]*[A-Z])(?=[\w-]*\d)[\w-]{32,}(?![\w/.-])"), "[토큰]"),
 ]
 CONFIDENTIAL = re.compile(r"대외비|기밀|사내\s*(?:한정|전용)|confidential|internal use only|do not distribute|\bNDA\b", re.I)
-# 백그라운드 Bash는 기다리지 않는다. 개발 서버처럼 끝나지 않는 명령이 흔하다 (실제 기록 13세션 중 다수)
-LAUNCHED = re.compile(r"\s*Async agent launched successfully")
-NOTIFIED = re.compile(r"<task-notification>.*?<tool-use-id>(.*?)</tool-use-id>", re.S)
+# 백그라운드 Bash·모니터는 기다리지 않는다. 개발 서버처럼 끝나지 않는 명령이 흔하다 (실제 기록 13세션 중 다수)
+NO_WAIT_TASKS = {"shell", "monitor"}
+DONE_STATUSES = {"completed", "failed", "killed", "stopped"}
 # Orca 봇: 홈 채팅만 기록한다. 스레드·자동화 대화의 마지막 답은 Slack 등 바깥에 그대로 올라간다
 ORCA_HOME = "Home"  # Orca가 홈 채팅에 붙이는 이름. 자동화는 Tidy-up 등, 스레드는 스레드 제목 (Orca 1.4.281 확인)
 NEW_CHAT = ".new-chat"  # 홈 채팅이 new-chat을 실행하며 남기는 표식. 다음 새 홈 채팅이 이 세션을 잇는다
@@ -222,20 +224,11 @@ def _queued_prompt(entry):
     return _text(a.get("prompt")) if isinstance(a, dict) and a.get("type") == "queued_command" else None
 
 
-def running_tasks(entries):
-    """백그라운드로 띄웠는데 아직 완료 알림이 오지 않은 서브에이전트의 tool_use_id."""
-    launched, done = set(), set()
-    for e in entries:
-        if e.get("isSidechain"):
-            continue
-        content = _message(e).get("content")
-        for b in content if isinstance(content, list) else []:
-            if isinstance(b, dict) and b.get("type") == "tool_result" and LAUNCHED.match(_text(b.get("content"))):
-                launched.add(b.get("tool_use_id"))
-        for text in (_queued_prompt(e), _text(content)):
-            if text and "<task-notification>" in text:
-                done.update(NOTIFIED.findall(text))
-    return launched - done
+def waiting_on(tasks):
+    """Stop 입력의 background_tasks 중 끝나기를 기다릴 서브에이전트가 있는가 (Claude Code 2.1.145+, 2026-12-02 실측).
+    키가 없으면 기다리지 않는다. MAX_DEFER를 넘겼을 때와 같은 결과다."""
+    return any(isinstance(t, dict) and t.get("type") not in NO_WAIT_TASKS and t.get("status") not in DONE_STATUSES
+               for t in tasks or [])
 
 
 def parse_turns(entries):
@@ -348,16 +341,25 @@ def pending_path(root, session=None):
     return root / DIR / (f".pending-checkpoint-{session[:8]}.md" if session and session != "?" else PENDING)
 
 
+# 체크포인트와 압축 요약이 함께 쓰는 항목. 화면에 그대로 보이므로 짧게 쓴다
+CHECKPOINT_SECTIONS = (
+    "현재 작업의 요구와 사용자 정정(원문 그대로. 이전 체크포인트의 원문도 잇되 끝난 작업 것은 뺌) / "
+    "확인된 사실(경로·명령·값·에러. 확인 못 한 것은 '추정:'으로 따로) / 서브에이전트 결과(결론·근거 파일·아직 반영 안 한 것) / "
+    "변경 파일과 검증 여부 / 결정(고른 것, 버린 것, 이유) / "
+    "막다른 길(실패한 시도와 이유) / 완료 기준(무엇이 되면 끝인가) / 다음 액션(1~3개, 파일 경로 포함)"
+)
+# 명령형 문구는 주입 방어에 걸릴 수 있어 사실로 적는다 (공식 문서 hooks#add-context-for-claude)
+COMPACT_GUIDE = ("leneu-session: 이 프로젝트의 압축 요약은 아래 항목을 ### 헤더로 이 순서대로 담고, "
+                 "해당 없는 항목은 빠지며, 비밀값은 적지 않습니다. 다음 액션이 요약의 마지막에 옵니다.\n"
+                 + CHECKPOINT_SECTIONS)
+
+
 def checkpoint_reason(root, recommend_clear, session=None, bot=False):
     """화면에 그대로 보이므로 짧게 쓴다."""
     lines = [
         f"leneu-session 체크포인트 시점입니다. 다른 작업 없이 {pending_path(root, session)} 하나만 Write로 쓰고 "
         "'체크포인트 저장'이라고만 답하세요.",
-        "### 헤더로 아래 순서대로, 해당 없는 항목은 빼고 6000자 이내, 비밀값 없이 씁니다: "
-        "현재 작업의 요구와 사용자 정정(원문 그대로. 이전 체크포인트의 원문도 잇되 끝난 작업 것은 뺌) / "
-        "확인된 사실(경로·명령·값·에러) / 서브에이전트 결과(결론·근거 파일·아직 반영 안 한 것) / "
-        "변경 파일과 검증 여부 / 결정(고른 것, 버린 것, 이유) / "
-        "막다른 길(실패한 시도와 이유) / 완료 기준(무엇이 되면 끝인가) / 다음 액션(1~3개, 파일 경로 포함)",
+        "### 헤더로 아래 순서대로, 해당 없는 항목은 빼고 6000자 이내, 비밀값 없이 씁니다: " + CHECKPOINT_SECTIONS,
     ]
     if load_secure(root):
         lines.append(SECURE_WRITER_NOTE)
@@ -507,7 +509,7 @@ def on_stop(data):
             elif not active and not is_noninteractive(_entrypoint()):
                 action = decide_checkpoint(load_config(root), sess, tokens)
                 # 서브에이전트가 도는 중이면 결과가 빠진 체크포인트가 되고, /clear하면 결과를 받을 세션이 사라진다
-                if action != "none" and running_tasks(entries) and sess.get("deferred", 0) < MAX_DEFER:
+                if action != "none" and waiting_on(data.get("background_tasks")) and sess.get("deferred", 0) < MAX_DEFER:
                     sess["deferred"] = sess.get("deferred", 0) + 1
                     action = "none"
                 elif action != "none":
@@ -719,7 +721,7 @@ def build_context(root, source, now, session=None):
         guidance += f"\n작성 시각: {written:%Y-%m-%d %H:%M}."
         if (now - written).total_seconds() > 24 * 3600:
             guidance += " 하루 이상 지난 기록이니 이어갈지 먼저 사용자에게 물어보세요."
-        others = other_work(root, mine, now)
+        others = other_work(root, mine, now)[-MAX_OTHERS:]
         if others:
             guidance += "\n같은 폴더의 다른 터미널에서 하던 작업도 있습니다(최근 24시간):\n" + "".join(
                 f"- {dt:%m-%d %H:%M} session={tag}: {gist}\n" for dt, tag, gist in others
@@ -727,11 +729,12 @@ def build_context(root, source, now, session=None):
                  "다른 작업의 기록은 로그에서 session=표시로 찾습니다.")
 
     # 다음 액션은 체크포인트 끝에 있어 앞뒤를 모두 남기고, 이후 턴 자리도 남긴다
-    limit = MAX_INJECT - min(len(turns), TURNS_ROOM)
+    budget = min(MAX_INJECT, CONTEXT_CAP - len(guidance) - 100)  # 100: 이음새와 "그 이후의 턴 기록" 머리
+    limit = budget - min(len(turns), TURNS_ROOM)
     if len(body) > limit:
         keep = (limit - 100) // 2
         body = f"{body[:keep]}\n\n[중략 {len(body) - 2 * keep}자. 전체: {path}]\n\n{body[-keep:]}"
-    room = max(0, MAX_INJECT - len(body))
+    room = max(0, budget - len(body))
     if len(turns) > room:
         turns = turns[-room:] if room else ""
     parts = [guidance, body]
@@ -932,15 +935,38 @@ def on_session_start(data):
 
 @home_only
 def on_precompact(data):
-    """압축은 컨텍스트만 지우고 transcript는 남는다. 원본 위치만 적어 둔다."""
+    """압축은 컨텍스트만 지우고 transcript는 남는다. 원본 위치와 압축 시점의 크기·방치 시간을 적고,
+    압축 요약이 체크포인트 항목을 담게 한다. 자리를 비운 사이의 자동 압축은 /clear 권고로 막을 수 없다
+    (2026-12-02 실측: 남아 있는 자동 압축 11건 모두 마지막 응답 54~55분 뒤)."""
     root = find_root(data.get("cwd"))
     if root is None:
         return
     now = datetime.now()
+    trigger = data.get("trigger", "?")
+    try:
+        entries = load_transcript(data.get("transcript_path"))
+        tokens, idle = context_tokens(entries), _idle_minutes(entries, datetime.now(timezone.utc))
+    except Exception:  # 계측 때문에 압축 지시가 빠지면 안 된다
+        tokens = idle = None
+    metrics = "".join(f" {k}={v}" for k, v in (("trigger", trigger), ("tokens", tokens), ("idle", idle)) if v is not None)
     append_log(root, (
-        f"\n## {now:%Y-%m-%d %H:%M} compact\n"
-        f"**메모:** 컨텍스트 압축({data.get('trigger', '?')}). 압축 전 원본: {data.get('transcript_path', '?')}\n"
+        f"\n## {now:%Y-%m-%d %H:%M} compact{metrics}\n"
+        f"**메모:** 컨텍스트 압축({trigger}). 압축 전 원본: {data.get('transcript_path', '?')}\n"
     ), now)
+    print(COMPACT_GUIDE)
+
+
+def _idle_minutes(entries, now_utc):
+    """마지막 항목 이후 흐른 분. 압축이 자리를 비운 사이에 일어났는지 가린다."""
+    for e in reversed(entries):
+        stamp = e.get("timestamp")
+        if isinstance(stamp, str):
+            try:
+                then = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            return int((now_utc - then).total_seconds() // 60) if then.tzinfo else None
+    return None
 
 
 @home_only
@@ -1038,7 +1064,8 @@ def cli_handoff_path(cwd, now, session=None):
         return HOME_REFUSAL
     handoffs = folder / "handoffs"
     handoffs.mkdir(exist_ok=True)
-    old = sorted(handoffs.glob("handoff-*.md"), key=lambda p: p.stat().st_mtime, reverse=True)[MAX_HANDOFFS - 1:]
+    keep = load_config(folder.parent)["keep_handoffs"]  # 0(기본)이면 지우지 않는다
+    old = sorted(handoffs.glob("handoff-*.md"), key=lambda p: p.stat().st_mtime, reverse=True)[keep - 1:] if keep else []
     for p in old:
         p.unlink()
     tag = f"-{session[:8]}" if session else ""  # 같은 폴더의 다른 터미널 것과 구분한다
@@ -1169,7 +1196,7 @@ def test_find_root_none_when_disabled():
 
 def test_load_config_defaults():
     cfg = load_config(_project())
-    assert cfg == {"context_window": 1000000, "clear_recommend_pct": 30, "checkpoint_every_pct": 5, "keep_log_days": 0}
+    assert cfg == {"context_window": 1000000, "clear_recommend_pct": 30, "checkpoint_every_pct": 5, "keep_log_days": 0, "keep_handoffs": 0}
 
 
 def test_load_config_override_keeps_other_defaults():
@@ -1335,16 +1362,19 @@ def _capture(fn, *args):
     return json.loads(buf.getvalue()) if buf.getvalue().strip() else None
 
 
-def _stop(root, tokens, active=False, sid="s1", prompt="요청"):
-    """토큰 수가 tokens인 transcript로 Stop 훅을 한 번 돌린다."""
+def _stop(root, tokens, active=False, sid="s1", prompt="요청", tasks=None):
+    """토큰 수가 tokens인 transcript로 Stop 훅을 한 번 돌린다. tasks는 Stop 입력의 background_tasks."""
     t = root / f"t-{sid}.jsonl"
     usage = {"input_tokens": tokens} if tokens else None
     n = sum(1 for _ in t.open()) if t.exists() else 0
     with t.open("a") as f:
         f.write(json.dumps(dict(_user(prompt), uuid=f"u{n}")) + "\n")
         f.write(json.dumps(dict(_assistant("답", usage=usage), uuid=f"a{n}")) + "\n")
-    return _capture(on_stop, {"cwd": str(root), "session_id": sid, "transcript_path": str(t),
-                              "stop_hook_active": active, "hook_event_name": "Stop"})
+    data = {"cwd": str(root), "session_id": sid, "transcript_path": str(t),
+            "stop_hook_active": active, "hook_event_name": "Stop"}
+    if tasks is not None:
+        data["background_tasks"] = tasks
+    return _capture(on_stop, data)
 
 
 def _log_text(root):
@@ -1567,15 +1597,41 @@ def test_session_start_noninteractive_injects_nothing():
     assert _with_entrypoint("sdk-cli", lambda: _capture(on_session_start, data)) is None
 
 
+def _raw(fn, *args):
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        fn(*args)
+    return buf.getvalue()
+
+
 def test_on_precompact_records_without_affecting_lookup():
     root = _project()
     _write_log(root, "2026-11-09", CKPT)
-    on_precompact({"cwd": str(root), "trigger": "auto", "transcript_path": "/tmp/t.jsonl"})
+    _raw(on_precompact, {"cwd": str(root), "trigger": "auto", "transcript_path": "/tmp/t.jsonl"})
     text = _log_text(root)
     assert " compact" in text and "/tmp/t.jsonl" in text and "auto" in text
     assert "체크포인트 본문표식" in latest_checkpoint(root)[1]
     assert "compact" not in latest_checkpoint(root)[1]
 
+
+def test_precompact_hands_checkpoint_sections_to_compaction():
+    """PreCompact가 stdout에 쓴 글은 압축 요약의 지시문이 된다 (공식 문서, 2026-12-02 /compact 실측).
+    자리를 비운 사이의 자동 압축에서도 요약이 체크포인트 항목을 담게 한다."""
+    root = _project()
+    out = _raw(on_precompact, {"cwd": str(root), "trigger": "auto", "transcript_path": "/tmp/t.jsonl"})
+    assert "막다른 길" in out and "다음 액션" in out and "원문 그대로" in out and len(out) < 10000
+    assert not out.lstrip().startswith("{")  # JSON이 아니라 지시문으로 읽힌다
+
+
+def test_compact_header_records_tokens_and_idle_minutes():
+    """기본값(5%/30%)을 자료로 다시 정하려고 압축 시점의 크기와 방치 시간을 남긴다."""
+    root = _project()
+    t = root / "t.jsonl"
+    then = (datetime.now(timezone.utc) - timedelta(minutes=55)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    t.write_text(json.dumps(dict(_assistant("답", usage={"input_tokens": 253586}), uuid="a1", timestamp=then)) + "\n")
+    _raw(on_precompact, {"cwd": str(root), "trigger": "auto", "transcript_path": str(t)})
+    header = next(l for l in _log_text(root).splitlines() if " compact" in l)
+    assert "trigger=auto" in header and "tokens=253586" in header and re.search(r"idle=5[45]\b", header)
 
 def _worktree(main_enabled=True):
     main = Path(tempfile.mkdtemp()).resolve()
@@ -1727,8 +1783,17 @@ def test_is_allowed_write_handoffs_only_direct_children():
     assert not is_allowed_write(root, str(d / "handoff-1.txt"))
 
 
+def test_cli_handoff_path_keeps_all_by_default():
+    root = _project()
+    for i in range(12):
+        _handoff(root, f"handoff-{i:02}.md", "x", datetime(2026, 11, 1 + i))
+    out = cli_handoff_path(str(root), datetime(2026, 11, 20, 14, 30))
+    assert "지웠습니다" not in out and len(list((root / ".leneu-session/handoffs").iterdir())) == 12
+
+
 def test_cli_handoff_path_prunes_to_make_room():
     root = _project()
+    (root / ".leneu-session" / "config.json").write_text('{"keep_handoffs": 10}')
     for i in range(12):
         _handoff(root, f"handoff-{i:02}.md", "x", datetime(2026, 11, 1 + i))
     out = cli_handoff_path(str(root), datetime(2026, 11, 20, 14, 30))
@@ -2123,6 +2188,8 @@ def test_build_context_long_checkpoint_keeps_next_action():
     assert "앞머리표식" in c and "꼬리표식" in c and "중략" in c and "이후 턴표식" in c
     assert len(c) <= 8000 + 1000
     assert "6000자" in checkpoint_reason(root, False)
+    # 요약은 미해결을 결론처럼 바꾸기 쉽다 (CompAct-Bench). 2026-12-02 비교에서 '추정:'이 일관되게 붙었다
+    assert "'추정:'" in checkpoint_reason(root, False) and "'추정:'" in COMPACT_GUIDE
 
 
 def test_render_turn_keeps_end_of_reply():
@@ -2133,10 +2200,9 @@ def test_render_turn_keeps_end_of_reply():
 
 # ---- 백그라운드 작업 대기
 
-def _launch(tid, text="Async agent launched successfully.\nagentId: x"):
-    """text가 리스트면 블록 목록으로, 문자열이면 그대로 결과 내용으로 쓴다 (실제 기록에 둘 다 있다)."""
-    return {"type": "user", "uuid": "L" + tid,
-            "message": {"content": [{"type": "tool_result", "tool_use_id": tid, "content": text}]}}
+def _task(kind="subagent", status="running"):
+    """Stop 입력 background_tasks의 항목 (2026-12-02 실측: id, type, status, description, agent_type)."""
+    return {"id": "a1", "type": kind, "status": status, "description": "d", "agent_type": "general-purpose"}
 
 
 def _notify(tid, status="completed"):
@@ -2144,36 +2210,26 @@ def _notify(tid, status="completed"):
     return {"type": "attachment", "uuid": "N" + tid, "attachment": {"type": "queued_command", "prompt": prompt}}
 
 
-def test_running_tasks_matches_launch_and_notification():
-    entries = [_launch("t1"), _launch("t2"), _notify("t1"), _launch("t3", "일반 결과"),
-               _launch("b1", "Command running in background with ID: b1."),  # 개발 서버 등은 기다리지 않는다
-               _launch("t4", [{"type": "text", "text": "Async agent launched successfully."}])]
-    assert running_tasks(entries) == {"t2", "t4"}
-    assert running_tasks(entries + [_notify("t2", "failed"), _notify("t4", "killed")]) == set()
-
-
-def _stop_with(root, tokens, extra=(), sid="s1"):
-    t = root / f"t-{sid}.jsonl"
-    with t.open("a") as f:
-        for e in extra:
-            f.write(json.dumps(e) + "\n")
-    return _stop(root, tokens, sid=sid)
+def test_waits_only_for_agents_not_shells():
+    assert waiting_on([_task()]) and waiting_on([_task("workflow")])
+    assert not waiting_on([_task("shell"), _task("monitor")])  # 개발 서버처럼 끝나지 않는 명령은 기다리지 않는다
+    assert not waiting_on([_task(status="completed")]) and not waiting_on([]) and not waiting_on(None)
 
 
 def test_stop_defers_checkpoint_until_background_tasks_finish():
     root = _project()
     _stop(root, 250000)
-    assert _stop_with(root, 350000, [_launch("t1")]) is None  # 서브에이전트가 도는 중
+    assert _stop(root, 350000, tasks=[_task()]) is None  # 서브에이전트가 도는 중
     assert "recommended" not in load_state(root)["s1"]
-    ctx = _stop_with(root, 351000, [_notify("t1")])["hookSpecificOutput"]["additionalContext"]
+    ctx = _stop(root, 351000, tasks=[])["hookSpecificOutput"]["additionalContext"]
     assert "/clear" in ctx
 
 
 def test_stop_stops_waiting_for_tasks_that_never_report():
     root = _project()
     _stop(root, 47000)
-    _stop_with(root, 200000, [_launch("t1")])
-    outs = [_stop(root, 200000 + i) for i in range(MAX_DEFER)]
+    _stop(root, 200000, tasks=[_task()])
+    outs = [_stop(root, 200000 + i, tasks=[_task()]) for i in range(MAX_DEFER)]
     assert outs[-1] is not None and all(o is None for o in outs[:-1])
 
 
@@ -2444,6 +2500,19 @@ def test_startup_lists_other_terminals_recent_work():
     old = build_context(root, "startup", datetime(2026, 11, 11, 15, 0))
     assert "다른 터미널" not in old  # 하루 넘은 것은 알리지 않는다
 
+
+def test_startup_context_stays_under_hook_cap_with_many_terminals():
+    """additionalContext가 10,000자를 넘으면 파일로 빠지고 앞 2,000자만 전달된다 (2026-12-02 실측).
+    다른 터미널이 많고 체크포인트·턴이 길어도 다음 액션까지 전부 들어가야 한다."""
+    root = _project()
+    others = "".join(f"\n## 2026-11-09 14:{i:02d} checkpoint tokens=1 session=o{i:07d}\n### 다음 액션\n"
+                     f"{'다른작업 ' * 30}\n" for i in range(20))
+    body = "앞머리 " + "가" * 9000 + "\n### 다음 액션\n꼬리표식\n"
+    mine = CKPT.replace("14:15", "14:50").replace("### 다음 액션\n체크포인트 본문표식\n", body)
+    turns = "".join(f"\n## 2026-11-09 14:5{i} turn session=s\n**요청:** {'턴 ' * 400}\n" for i in range(5, 10))
+    _write_log(root, "2026-11-09", others + mine + turns)
+    ctx = build_context(root, "startup", datetime(2026, 11, 9, 15, 0))
+    assert len(ctx) <= CONTEXT_CAP and "꼬리표식" in ctx and "다른 터미널" in ctx
 
 def test_startup_one_terminal_has_no_other_work_note():
     root = _project()

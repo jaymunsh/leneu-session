@@ -14,7 +14,7 @@ Long tasks outlive a single context window. Waiting for auto-compact means summa
 .                                  any short input, and work continues
 ```
 
-> **Status: 0.4.0, early.** The hooks, checkpoints and resume logic are covered by a self-test. The full interactive flow (checkpoint, `/clear`, `.`, `/compact`, interrupt) has been run in a real session in the default permission mode, but not yet in auto mode or over a long real-world trial. Please report anything odd.
+> **Status: 0.5.0, early.** The hooks, checkpoints and resume logic are covered by a self-test. The full interactive flow (checkpoint, `/clear`, `.`, `/compact`, interrupt) has been run in a real session in the default permission mode, but not yet in auto mode or over a long real-world trial. Please report anything odd.
 
 ## Contents
 
@@ -38,7 +38,7 @@ claude plugin marketplace add jaymunsh/leneu-session
 claude plugin install leneu-session@leneu-session
 ```
 
-Then run `/reload-plugins`, since commands and hooks are loaded at that point and `/clear` does not reload them. You install it once, not per repository. It requires `python3` (3.8 or newer) and has no other dependencies.
+Then run `/reload-plugins`, since commands and hooks are loaded at that point and `/clear` does not reload them. You install it once, not per repository. It requires Claude Code 2.1.163 or newer and `python3` (3.8 or newer), and has no other dependencies.
 
 To update later:
 
@@ -197,8 +197,11 @@ Create `.leneu-session/config.json` if you need to. Every key is optional, and i
 | `clear_recommend_pct` | `30` | Recommend `/clear` at the end of the first turn past this percentage of the window, then at each later checkpoint. |
 | `checkpoint_every_pct` | `5` | Request a checkpoint each time context grows by this percentage of the window. |
 | `keep_log_days` | `0` | Delete daily logs older than this many days at session start. `0` keeps them forever. |
+| `keep_handoffs` | `0` | When `/leneu-handoff` runs, keep only this many newest handoffs and delete the rest. `0` keeps them all. |
 
 With the defaults, a checkpoint is requested about every 50K tokens, and the recommendation appears at the end of the first turn past 300K. Hooks only run between turns, so one long turn can overshoot the threshold.
+
+On 1M-window models auto-compact fires at about 37–40% (367K–400K), so the 30% recommendation comes first. Compaction while you're away (200K or more, idle about an hour) can't be headed off by a recommendation, so the compaction summary is made to carry the checkpoint sections instead (see `PreCompact` below).
 
 **If you use a 200K window, change this.** Otherwise auto-compact may fire before any recommendation appears:
 
@@ -218,7 +221,7 @@ Nothing until you run a command that needs it.
 <your project>/.leneu-session/
 ├── .gitignore              # contains *, so the whole folder stays out of git
 ├── logs/YYYY-MM-DD.md      # turns and checkpoints, append-only (see keep_log_days)
-├── handoffs/handoff-*.md   # from /leneu-handoff, newest 10 kept, named with the session
+├── handoffs/handoff-*.md   # from /leneu-handoff, named with the session (see keep_handoffs)
 ├── project-brief.md        # from /leneu-brief, updated in place
 ├── config.json             # optional
 ├── secure.json             # /leneu-secure state and word list
@@ -255,14 +258,16 @@ One Python script, five hooks.
 | `Stop` | Each turn ends | Logs new turns, moves a finished checkpoint into the log, and asks for a new checkpoint when one is due and no background subagent is running |
 | `SessionStart` | A session starts | Recovers a checkpoint left behind by an interrupted session, prunes old logs if configured, injects the context from the table above, reports hook errors, and enables new git worktrees |
 | `PreToolUse` (`Write`) | Before a file write | Auto-approves only the plugin's own checkpoint and handoff files. In secure mode, masks their content first and asks when it finds a confidentiality marker |
-| `PreCompact` | Before compaction | Notes where the uncompacted transcript lives |
+| `PreCompact` | Before compaction | Notes the context size, idle time and where the uncompacted transcript lives, and hands the compaction the checkpoint sections to use |
 | `SessionEnd` | A session ends, including `/clear` | Logs a turn you interrupted with Esc, which `Stop` never saw |
 
 Some design decisions worth knowing:
 
 - **Context size comes from the transcript.** Hooks aren't told the context percentage, so the script sums the last main response's `input_tokens`, `cache_creation_input_tokens` and `cache_read_input_tokens`. Subagent usage is excluded, and a drop in the total is treated as compaction.
 - **Prompts typed while Claude works are logged.** They're stored as `queued_command` attachments rather than user entries, so earlier versions missed them.
-- **Running subagents are found in the transcript.** A launch result says `Async agent launched successfully`, and completion arrives as a `<task-notification>` with the same tool-use id.
+- **Running subagents come from the `Stop` input's `background_tasks`.** Background Bash commands and monitors aren't waited for, since they're often dev servers that never finish.
+- **It sets the shape of the compaction summary.** Whatever the `PreCompact` hook prints becomes instructions for the summary. A `/compact <instructions>` from the user still applies too.
+- **Restore text stays under 9,500 characters.** Hook output over 10,000 characters is moved to a file and only the first 2,000 reach Claude, which would cut off the next actions at the end.
 - **Checkpoints use `additionalContext`, not `decision: block`.** A block gets stored in the transcript as a hook error, and models then wrote about that "error" in their checkpoints.
 - **Two steps keep the log format safe.** Claude writes to a temporary file, and the hook adds the header and timestamp when moving it into the log. Any `#` or `##` headers in the body get demoted so they can't look like new log sections. Code blocks are left alone.
 - **Hooks never block your work.** Every failure is caught, logged and reported later, and the script always exits 0. A failed `/clear` restore is reported right away.

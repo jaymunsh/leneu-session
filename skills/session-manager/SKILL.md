@@ -12,14 +12,14 @@ description: leneu-session의 복귀, 작업 로그 검색, 수동 기록. Use w
 ```
 .leneu-session/
 ├── logs/YYYY-MM-DD.md   # 턴 기록, 체크포인트, 압축 시점. 삽입만 한다
-├── handoffs/handoff-*.md # /leneu-handoff 문서. 최근 10개
+├── handoffs/handoff-*.md # /leneu-handoff 문서. keep_handoffs가 0이면 모두 보관
 ├── project-brief.md      # /leneu-brief 문서
-├── config.json           # 선택. context_window, clear_recommend_pct, checkpoint_every_pct, keep_log_days
+├── config.json           # 선택. context_window, clear_recommend_pct, checkpoint_every_pct, keep_log_days, keep_handoffs
 ├── secure.json           # /leneu-secure 상태. enabled가 true면 보안 모드
 └── disabled              # 있으면 훅이 꺼진다
 ```
 
-로그의 절 헤더는 `## YYYY-MM-DD HH:MM turn|checkpoint|compact` 형식이다. 체크포인트의 `**원본:**` 은 전체 대화 transcript 경로라서, 잘린 출력이나 대화 전문이 필요하면 그 파일을 grep 한다. 크기가 클 수 있으니 통째로 읽지 않는다.
+로그의 절 헤더는 `## YYYY-MM-DD HH:MM turn|checkpoint|compact` 형식이다. compact 헤더에는 `trigger=`, `tokens=`, `idle=`(마지막 응답 뒤 흐른 분)이 붙는다. 체크포인트의 `추정:` 줄은 확인되지 않은 내용이니 복귀할 때 사실로 다루지 않는다. 체크포인트의 `**원본:**` 은 전체 대화 transcript 경로라서, 잘린 출력이나 대화 전문이 필요하면 그 파일을 grep 한다. 크기가 클 수 있으니 통째로 읽지 않는다.
 
 ## 복귀
 

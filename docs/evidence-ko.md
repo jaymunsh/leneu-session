@@ -2,7 +2,7 @@
 
 English: [evidence.md](evidence.md)
 
-이 문서는 설계의 근거를 정리합니다. 외부 주장은 원문에서 인용했고, 2026-11-12에 출처를 직접 열어 확인했습니다. 온라인에서 돌지만 출처에서 찾지 못한 주장은 사실처럼 되풀이되지 않도록 마지막에 따로 적었습니다.
+이 문서는 설계의 근거를 정리합니다. 외부 주장은 원문에서 인용했고, 2026-11-12에 출처를 직접 열어 확인했습니다. 2026-12-02에 더하거나 고친 항목에는 그 날짜를 적었습니다. 온라인에서 돌지만 출처에서 찾지 못한 주장은 사실처럼 되풀이되지 않도록 마지막에 따로 적었습니다.
 
 ## 1. 컨텍스트가 길어지면 모델이 흐려진다
 
@@ -22,9 +22,9 @@ English: [evidence.md](evidence.md)
 
 **leneu-session이 가져온 것:** 지금 쓰는 컨텍스트는 작게 두고, 중요한 상태는 대화가 아니라 파일에 둡니다. 체크포인트가 그 메모입니다.
 
-## 2. 짧은 컨텍스트와 인계는 싸고, 잃는 것이 적다
+## 2. 짧은 컨텍스트와 인계는 잃는 것이 적다
 
-**Belcak 외, [You don't need long context](https://arxiv.org/abs/2611.05306)** (arXiv:2611.05306, 2026-11)
+**Belcak 외, [You don't need long context](https://arxiv.org/abs/2611.05306)** (arXiv:2611.05306, v1 2026-11-03. 2026-12-02에도 판은 이것 하나뿐)
 
 > frontier language models sacrifice little to no task accuracy when maintaining short contexts.
 
@@ -34,19 +34,36 @@ English: [evidence.md](evidence.md)
 
 > Their numerical boundaries are rough rules of thumb.
 
-이 문장은 "짧은 컨텍스트"를 16K–50K로 정의한 부분에 대한 것입니다.
+이 문장은 "짧은 컨텍스트"를 16K–50K로 정의한 부분에 대한 것입니다. 저자들은 이렇게 단서를 답니다.
 
-논문의 압축 방식은 세 가지를 남깁니다(부록 A의 요약이며 원문 인용은 아님).
-- 과제를 거의 원문 그대로
-- 현재 상태와 다음 단계
-- 계획과 완료 조건
+> Our evidence does not rule out the existence of tasks for which long context is beneficial
 
-체크포인트 항목은 이 셋에 맞췄습니다. 요구는 원문 그대로, 다음 액션, 완료 기준입니다.
+좋은 압축이 남기는 것(부록 A, 2026-12-02 원문 인용):
+
+> the most accuracy-preserving compactions, regardless of the frequency of compaction, are those that contain (1) a verbatim or near-verbatim copy of the input task, (2) a record of agent's current occupation, intentions, and planned next steps, and (3) all the artifacts that are of direct relevance to future execution, including (3a) a decomposed plan made from the input task, (3b) a list of requirements detailing when to consider the task complete, …
+
+체크포인트 항목은 이것에 맞췄습니다. 요구는 원문 그대로, 다음 액션, 완료 기준입니다. 논문의 압축 프롬프트(부록 G)도 "Separate observations from unverified ideas"라고 요구해서, 체크포인트는 확인하지 못한 내용에 `추정:`을 붙입니다.
+
+**공개 비판 (2026-12-02).** Shen, "Short versus Short", Zenodo 2026-11-07, [doi:10.5281/zenodo.24032933](https://doi.org/10.5281/zenodo.24032933). 동료 심사 전 프리프린트이고 초록만 읽었습니다.
+
+> the paper's uncompacted baselines have median per-task histories of 7.2K–32K tokens, against the paper's own reference of approximately 256K tokens
+
+> compaction lowered GPT 5.6 Sol's aggregate token use in 17 of 22 configurations yet raised its nominal cost in 21 of 22.
+
+두 지적 모두 논문의 표 3과 맞습니다. 비교군의 길이 중간값이 32K(Opus)와 18K(GPT)이고, 실제 정가 기준으로 GPT의 비용은 압축하면 $167.68에서 $184~$203로 올랐습니다. 그래서 이 논문은 방향(지금 쓰는 컨텍스트를 짧게 두고 구조화된 메모로 인계)의 근거이지, 200K 이상 세션의 기준값 근거는 아닙니다.
+
+**요약은 정보를 잃는다 (2026-12-02).** Chen 외, [CompAct-Bench](https://arxiv.org/abs/2611.25673) (arXiv:2611.25673). 압축기 12종, 10% 보존 조건입니다.
+
+> average post-compaction accuracy falls to 56.7%, and the best model reaches only 68.5%
+
+> 69.1% are preserved, 25.3% omitted, 5.6% distorted
+
+전형적인 왜곡으로 "turning unresolved issues into apparent conclusions"를 듭니다. 체크포인트를 압축 요약과 따로 남기고, 추정을 표시하는 이유입니다.
 
 **논문에서 가져오지 *않은* 것:**
 
 - **토큰 기준값:** Claude Code는 첫 메시지 전에 이미 약 47K 토큰을 씁니다(시스템 프롬프트, 도구, CLAUDE.md). 그래서 16K–48K 한도를 그대로 쓸 수 없습니다.
-- **비용 배수:** 오픈 웨이트 모델의 GPU 서빙 비용 추정이라 Claude API 요금과는 다릅니다. Claude는 프롬프트 캐시 덕분에 긴 컨텍스트를 다시 읽는 비용이 이미 낮습니다.
+- **비용 주장:** 7배는 오픈 웨이트 모델의 GPU 서빙 비용 추정입니다. "2.2배~233배"는 논문에 있지만, 논문의 가상 요금제(부록 B)로 추정한 두 범위를 이은 숫자입니다. 긴 작업은 "ranging from 2.2x to 8.8x for Opus 4.5 and from 2.4x to 5.0x for GPT 5.6 Sol", 긴 입력은 "from 6.5x to 54.6x for Opus 4.5 and from 4.4x to 233.3x for GPT 5.6 Sol"입니다. 실제 정가로는 압축이 GPT의 비용을 올렸습니다. Claude는 프롬프트 캐시 덕분에 긴 컨텍스트를 다시 읽는 비용이 이미 낮고, 다른 연구는 컨텍스트를 덜어내면 "increases cost by 38--116% with a tenth-price cache"라고 측정했습니다([arXiv:2611.22238](https://arxiv.org/abs/2611.22238)).
 
 ## 3. Claude Code 공식 안내
 
@@ -54,9 +71,17 @@ English: [evidence.md](evidence.md)
 
 > run `/clear` when switching to unrelated work. Old conversation crowds out the files you need next and costs tokens on every message.
 
-> Claude Code compacts automatically as you approach the limit
+**Claude Code가 압축하는 시점 (2026-12-02).** [Model config](https://code.claude.com/docs/en/model-config#compaction-near-400k-on-a-1m-model):
 
-문서는 언제 정리하는 게 가장 좋은지는 말하지 않습니다. 그 답은 아래 4절의 실측으로 정했습니다.
+> On `auto` at 400K, compaction runs at about 367K tokens. The status line's `used_percentage` then reads about 37%, because it counts against the full 1M.
+
+[자리 비움 압축(idle compaction)](https://code.claude.com/docs/en/settings-reference#idlecompaction)은 2.1.299부터 기본으로 켜져 있습니다. 컨텍스트가 기준("default of 200,000")에 이르고 "about an hour has passed since the last request"일 때 일어납니다.
+
+**[훅 문서: PreCompact 출력](https://code.claude.com/docs/en/hooks#precompact-output)**
+
+> When a PreCompact hook exits 0 and doesn't block, Claude Code uses its stdout as instructions for the compaction summary. Keep that stdout under 10,000 characters per hook.
+
+leneu-session은 여기에 체크포인트 항목을 출력합니다. 그래서 아무도 보지 않을 때 일어난 압축도 체크포인트 모양의 요약을 남깁니다. 2026-12-02에 `/compact`로 확인했고, 요약에 여덟 항목이 모두 나왔습니다.
 
 ## 4. 실제 세션에서 잰 값
 
@@ -73,7 +98,7 @@ English: [evidence.md](evidence.md)
 | 모델이 일하는 도중 입력해서 이전 버전이 기록하지 못한 메시지 | 43건 |
 | 세션이 끝날 때 아직 도는 것으로 남은 백그라운드 서브에이전트 | 기록 83개 중 0건 |
 
-**체크포인트 간격이 5%인 이유:** 이 기록에서는 컨텍스트가 다 차기 한참 전에 압축이 일어나는 경우가 많았습니다. 간격을 5%로 두면 모든 압축 직전에 되살릴 체크포인트가 있었고, 늘어난 토큰은 2%가 안 됐습니다.
+**체크포인트 간격이 5%인 이유:** 이 기록에서는 컨텍스트가 다 차기 한참 전에 압축이 일어나는 경우가 많았습니다. 2026-12-02에 다시 세어 보니 이유가 보였습니다. 디스크에 남은 자동 압축 11건(28건과는 다른, 더 작은 표본)이 모두 마지막 응답 54~55분 뒤, 218K~354K 토큰에서 일어난 자리 비움 압축이었습니다. 간격을 5%로 두면 모든 압축 직전에 되살릴 체크포인트가 있었고, 늘어난 토큰은 2%가 안 됐습니다.
 
 **그래도 `/clear` 권유를 30%에 두는 이유:** 권유가 압축보다 먼저 나온 경우는 21%뿐이었습니다. 18%로 낮추면 전부 먼저 나옵니다. 그래도 기본값을 30%로 둔 건, `/clear`를 너무 일찍 권하면 아직 쓸모 있는 맥락까지 끊기기 때문입니다. 권유가 늦는 경우는 체크포인트와 압축 후 복원이 보완합니다. 일찍 정리하는 쪽이 좋으면 `clear_recommend_pct`를 낮추세요.
 
@@ -83,6 +108,5 @@ English: [evidence.md](evidence.md)
 
 - **"컨텍스트 40% 안팎에서 인계하라":** 논문에도 Anthropic 문서에도 없습니다.
 - **"압축하는 시점에 모델은 가장 멍청한 상태다(least intelligent point)":** Claude Code 문서와 Anthropic 엔지니어링 글 어디에서도 이 표현을 찾지 못했습니다.
-- **"비용 2.2배~233배 절감":** 논문 뒷부분에 나올 수 있지만 원문 문장으로 확인하지 못했습니다. 논문도 비용 수치를 추정치라고 밝힙니다.
 - **"16K–36K(약 30~40%)":** 단위 오류입니다. 16K–36K는 1M 창의 약 2~4%입니다.
 - **"Brainy Papers" 실험(`/compact` 뒤 세부 사항 6가지가 모두 사라짐):** 출처를 찾지 못했습니다.
