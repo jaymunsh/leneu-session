@@ -19,7 +19,7 @@ description: leneu-session의 복귀, 작업 로그 검색, 수동 기록. Use w
 └── disabled              # 있으면 훅이 꺼진다
 ```
 
-로그의 절 헤더는 `## YYYY-MM-DD HH:MM turn|checkpoint|compact` 형식이다. compact 헤더에는 `trigger=`, `tokens=`, `idle=`(마지막 응답 뒤 흐른 분)이 붙는다. 체크포인트의 `추정:` 줄은 확인되지 않은 내용이니 복귀할 때 사실로 다루지 않는다. 체크포인트의 `**원본:**` 은 전체 대화 transcript 경로라서, 잘린 출력이나 대화 전문이 필요하면 그 파일을 grep 한다. 크기가 클 수 있으니 통째로 읽지 않는다.
+로그의 절 헤더는 `## YYYY-MM-DD HH:MM turn|checkpoint|compact` 형식이다. compact 헤더에는 `trigger=`, `tokens=`, `idle=`(마지막 응답 뒤 흐른 분)이 붙는다. turn 헤더에는 `model=`(그 턴 마지막 응답의 모델/추론 수준)이 붙고, `**위임:**` 줄은 서브에이전트에 맡긴 일(종류, 지정한 모델/추론 수준, 짧은 설명)이다. 체크포인트의 `추정:` 줄은 확인되지 않은 내용이니 복귀할 때 사실로 다루지 않는다. 체크포인트의 `**원본:**` 은 전체 대화 transcript 경로라서, 잘린 출력이나 대화 전문이 필요하면 그 파일을 grep 한다. 크기가 클 수 있으니 통째로 읽지 않는다.
 
 ## 복귀
 
