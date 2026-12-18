@@ -14,7 +14,7 @@ Long tasks outlive a single context window. Waiting for auto-compact means summa
 .                                  any short input, and work continues
 ```
 
-> **Status: 0.5.2, early.** The hooks, checkpoints and resume logic are covered by a self-test. The full interactive flow (checkpoint, `/clear`, `.`, `/compact`, interrupt) has been run in a real session in the default permission mode, but not yet in auto mode or over a long real-world trial. Please report anything odd.
+> **Status: 0.5.3, early.** The hooks, checkpoints and resume logic are covered by a self-test. The full interactive flow (checkpoint, `/clear`, `.`, `/compact`, interrupt) has been run in a real session in the default permission mode, but not yet in auto mode or over a long real-world trial. Please report anything odd.
 
 ## Contents
 
@@ -201,7 +201,7 @@ Create `.leneu-session/config.json` if you need to. Every key is optional, and i
 
 With the defaults, a checkpoint is requested about every 50K tokens, and the recommendation appears at the end of the first turn past 300K. Hooks only run between turns, so one long turn can overshoot the threshold.
 
-On 1M-window models auto-compact fires at about 37–40% (367K–400K), so the 30% recommendation comes first. Compaction while you're away (200K or more, idle about an hour) can't be headed off by a recommendation; the checkpoints written every 5% and the restore right after compaction cover it.
+On 1M-window models auto-compact fires at about 37–40% (367K–400K), so the 30% recommendation comes first. The point is Claude Code's auto-compact window (`modelSettings.<model>.autoCompactWindow` in `~/.claude/settings.json`, or `CLAUDE_CODE_AUTO_COMPACT_WINDOW`) minus a 33K buffer: `400000` compacts at about 367K. Check it with `/context`. Keep it above 300K, or the recommendation never comes first. Compaction while you're away (200K or more, idle about an hour) can't be headed off by a recommendation; the checkpoints written every 5% and the restore right after compaction cover it.
 
 **If you use a 200K window, change this.** Otherwise auto-compact may fire before any recommendation appears:
 

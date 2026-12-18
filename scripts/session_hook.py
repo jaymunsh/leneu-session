@@ -68,7 +68,7 @@ ORCA_HOME = "Home"  # Orca가 홈 채팅에 붙이는 이름. 자동화는 Tidy-
 NEW_CHAT = ".new-chat"  # 홈 채팅이 new-chat을 실행하며 남기는 표식. 다음 새 홈 채팅이 이 세션을 잇는다
 NEW_CHAT_WINDOW = 24 * 3600  # 새 홈 채팅은 첫 메시지가 와야 시작된다 (2026-12-02 실측 3분 14초). 이름으로 거르므로 넉넉해도 된다
 NEW_CHAT_CMD = re.compile(r"\bbot\s+new-chat\b")
-TITLE_LINES = 50  # 실제 봇 기록 40개 모두 이름이 첫 줄이었다 (Orca 1.4.281)
+TITLE_CHUNK = 64 * 1024  # 대화 이름은 수십 줄마다 다시 붙는다 (2026-12-18 실측: 3,691줄에 152번). 끝에서 이만큼씩 거꾸로 읽는다
 
 
 def find_root(cwd):
@@ -451,32 +451,45 @@ def home_only(handler):
 
 
 def _bot_home(root, data):
-    """이름이 Home인 대화만 홈 채팅이다. 상태의 home은 이름을 확인했을 때만 남기므로 믿어도 된다."""
+    """지금 이름이 Home인 대화만 홈 채팅이다. 이름은 바뀔 수 있어(Home (fork)→Home, Home→다른 이름) 매번 읽고,
+    기록을 못 읽을 때만 상태에 남긴 마지막 판정을 쓴다."""
     sid = data.get("session_id")
     state = load_state(root)
-    if sid and state.get(sid, {}).get("home"):
-        return True
-    if _title(data.get("transcript_path")) != ORCA_HOME:
-        return False
-    if sid:
-        state.setdefault(sid, {})["home"] = True
+    title = _title(data.get("transcript_path"))
+    if title is None:
+        return bool(sid and state.get(sid, {}).get("home"))
+    home = title == ORCA_HOME
+    if sid and bool(state.get(sid, {}).get("home")) != home:
+        if home:
+            state.setdefault(sid, {})["home"] = True
+        else:
+            state[sid].pop("home")
         save_state(root, state)
-    return True
+    return home
 
 
 def _title(path):
-    """Orca가 대화 기록 맨 앞에 쓰는 대화 이름. 봇 기록은 100MB를 넘기도 해 앞부분만 읽는다.
-    ponytail: 이름이 TITLE_LINES 뒤에 붙는 대화는 홈으로 못 알아본다. 그런 Orca 버전이 나오면 끝까지 읽는다."""
+    """대화의 지금 이름: 기록에 마지막으로 붙은 custom-title. Orca fork 대화는 앞에 원래 대화가 복사돼
+    "Home (fork)"가 수백 줄 뒤에, 그 다음에 "Home"이 붙는다. 봇 기록은 100MB를 넘기도 해 끝에서 거꾸로 읽는다.
+    ponytail: 이름이 아예 없는 대화는 매번 끝까지 읽는다. 봇 대화는 모두 이름이 있어 아직 문제 없다."""
     try:
-        with open(path, errors="replace") as f:
-            for _, line in zip(range(TITLE_LINES), f):
-                try:
-                    e = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(e, dict) and e.get("type") == "custom-title" and isinstance(e.get("customTitle"), str):
-                    return e["customTitle"]
-    except (OSError, TypeError):
+        with open(path, "rb") as f:
+            end, tail = f.seek(0, 2), b""
+            while end > 0:
+                start = max(0, end - TITLE_CHUNK)
+                f.seek(start)
+                lines = (f.read(end - start) + tail).split(b"\n")
+                tail, end = (b"", 0) if start == 0 else (lines.pop(0), start)  # 잘린 첫 줄은 다음 조각과 붙인다
+                for line in reversed(lines):
+                    if b'"custom-title"' not in line:
+                        continue
+                    try:
+                        e = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(e, dict) and e.get("type") == "custom-title" and isinstance(e.get("customTitle"), str):
+                        return e["customTitle"]
+    except (OSError, TypeError, ValueError):
         pass
     return None
 
@@ -2770,6 +2783,29 @@ def test_bot_home_is_remembered_without_rereading_title():
         (root / "t-home1.jsonl").write_text("")  # 제목이 안 보여도 한 번 홈이면 홈이다
         _stop(root, 47000, sid="home1", prompt="둘째요청")
         assert "둘째요청" in _log_text(root) and load_state(root)["home1"]["home"]
+    _bot(run)
+
+
+def test_bot_fork_home_is_recognised_by_its_last_title():
+    def run(root):
+        # Orca fork: 원래 대화가 수백 줄 복사된 뒤 "Home (fork)", 이어서 "Home"이 붙는다 (bot-11 실제 기록 모양)
+        for i in range(400):
+            _append(root / "t-fork1.jsonl", dict(_user("x" * 300), uuid=f"old{i}"))
+        _titled(root, "fork1", "Home (fork)")
+        _titled(root, "fork1", ORCA_HOME)
+        assert _title(str(root / "t-fork1.jsonl")) == ORCA_HOME
+        _stop(root, 47000, sid="fork1", prompt="포크요청")
+        assert "포크요청" in _log_text(root) and load_state(root)["fork1"]["home"]
+    _bot(run)
+
+
+def test_bot_home_renamed_away_is_no_longer_home():
+    def run(root):
+        _titled(root, "home1", ORCA_HOME)
+        _stop(root, 47000, sid="home1", prompt="첫요청")
+        _titled(root, "home1", "배포 스레드")
+        assert _stop(root, 400000, sid="home1", prompt="이름바뀐요청") is None
+        assert "이름바뀐요청" not in _log_text(root) and "home" not in load_state(root)["home1"]
     _bot(run)
 
 
