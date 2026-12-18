@@ -32,7 +32,7 @@ Turned on in a bot folder (`~/.orca/bots/<bot>`), it runs in bot mode with no ex
 ## How it tells them apart
 
 - **Bot mode:** `CLAUDE_CODE_ENTRYPOINT=orca` and a folder under `~/.orca/bots/`. Orca workers running in ordinary projects don't count.
-- **Home Chat:** the chat name Orca writes into the transcript is `Home`. Automation chats get other names, such as `Tidy-up` or `Look around`. A chat with no name yet isn't treated as the Home Chat.
+- **Home Chat:** the chat's current name, the last one Orca wrote into the transcript, is `Home`. A Home Chat forked by Orca starts with a copy of the old chat, then gets `Home (fork)` and then `Home`, so the hook reads the transcript from the end. A chat renamed away from `Home` stops being treated as the Home Chat. Automation chats get other names, such as `Tidy-up` or `Look around`. A chat with no name yet isn't treated as the Home Chat.
 - **A new Home Chat starting:** its transcript file doesn't exist yet at that point, so the hook checks whether the chat's Orca id (`ORCA_AGENT_SESSION_ID`) is the Home Chat id that `orca bot chats` reports. It asks only when a `new-chat` marker is waiting.
 - **Spotting `new-chat`:** the PreToolUse hook runs only for this command, through the condition `Bash(*bot new-chat*)`. Other Bash calls don't start the script.
 
