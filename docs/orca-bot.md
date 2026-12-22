@@ -6,9 +6,9 @@
 
 Checked on a real bot on 2026-12-02: logging and checkpoints in the Home Chat, the new Home Chat picking up the work after "start fresh" (including one that started 3 minutes after `new-chat`), and chats other than the Home Chat left untouched. Restore after compaction hasn't been checked on a bot yet.
 
-Resuming after `/clear` (0.7.0), 2026-12-22: how Orca opens the new conversation was checked in the code of Orca 1.4.316 and in the records of 5 Home Chats that had already been cleared. With Claude Code 2.1.354 started the same way, the Home Chat picked up the work and a thread starting at the same moment received nothing. Typing `/clear` in a real bot chat hasn't been tried yet.
+Resuming after `/clear` (0.7.0), 2026-12-22: how Orca opens the new conversation was checked in the code of Orca 1.4.316 and in the records of 5 Home Chats that had already been cleared. With Claude Code 2.1.354 started the same way, the Home Chat picked up the work and a thread starting at the same moment received nothing. Typing `/clear` in a real Home Chat hasn't been tried yet.
 
-Side chats (0.8.0), 2026-12-22: the rule for telling chats apart comes from the code of Orca 1.4.316 and from real bot transcripts. It recognised all 12 chats the owner had opened and picked none of the chats opened with a preset name. There were no real Slack or GitHub thread transcripts to check, so those were tested with the headers found in the code. Typing `/clear` in a real side chat hasn't been tried yet.
+Side chats (0.8.0), 2026-12-22: the rule for telling chats apart comes from the code of Orca 1.4.316 and from real bot transcripts. It recognised all 12 chats the owner had opened and picked none of the chats opened with a preset name. There were no real Slack or GitHub thread transcripts to check, so those were tested with the headers found in the code. On the same day, with 0.8.0 installed on a real bot, the owner typed `/clear` in a side chat and sent only `.`, and the work carried on from that chat's own checkpoint.
 
 ## Turning it on
 
