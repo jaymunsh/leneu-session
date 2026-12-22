@@ -862,6 +862,13 @@ def _has_record(root, session):
     return bool(latest_checkpoint(root, session) or latest_handoff(root, session))
 
 
+def _took(root, session):
+    """이 줄기가 처음에 이어받은 다른 대화의 기록 [파일, 제목]. 파일이 지워졌으면 없다."""
+    state = load_state(root)
+    took = next((state[s]["took"] for s in session if state.get(s, {}).get("took")), None)
+    return took if took and Path(took[0]).exists() else None
+
+
 def _fork_origin(path):
     """(복제된 대화인가, 원래 세션 id). Claude Code는 복사한 항목에 forkedFrom을 남긴다. Orca가 복제한 대화에는
     없을 때도 있어 "(fork)" 이름으로도 안다 (2026-12-22 실제 기록: 복제 8개 중 2개가 forkedFrom 없음)."""
@@ -907,19 +914,25 @@ SEARCH_FIRST = ("예전 명령·값·결정은 기억으로 답하지 말고 .le
 OWNER_HEAD = "오너가 최근에 한 말(원문, 시간순). 금지·정정은 계속 지키고, 이미 끝난 요청은 다시 하지 마세요:"
 
 
-def build_context(root, source, now, session=None, unsure=False):
+def build_context(root, source, now, session=None, unsure=False, sid=None):
+    """sid: 이 글을 받는 세션. 다른 대화의 기록을 받으면 그 위치를 상태에 남긴다."""
     if source not in ("clear", "startup", "compact", "new-chat"):
         return None
-    borrowed = False
-    if source != "compact" and session and OWN_ONLY not in session and not _has_record(root, session):
-        own = [*session, OWN_ONLY]  # 체크포인트를 남긴 적 없는 세션이면 자기 턴만 쓴다
-        session = own if turns_after(root, None, own) else None  # 자기 것이 전혀 없을 때만 가장 최근 기록과 그 뒤의 턴을 쓴다
-        borrowed = session is None
+    borrowed, took = False, None
+    if source != "compact" and session and not _has_record(root, session):
+        took = _took(root, session)
+        if OWN_ONLY not in session:
+            own = [*session, OWN_ONLY]  # 체크포인트를 남긴 적 없는 세션이면 자기 턴만 쓴다
+            session = own if turns_after(root, None, own) else None  # 자기 것이 전혀 없을 때만 가장 최근 기록과 그 뒤의 턴을 쓴다
+            borrowed = session is None
     latest = _latest_source(root, session, own_only=source == "compact" or OWN_ONLY in (session or ()))
     if source == "compact" and not latest:
         return None  # 턴 기록은 압축 요약이 이미 담고 있다
     since, body, path = latest or (None, "", None)
     mine = _record_tag(body, path)
+    here = [str(path), _clip(mask_secrets(body.split("\n", 1)[0]), 200)] if body else None
+    if sid and here and not session:
+        save_state(root, {sid: {**load_state(root).get(sid, {}), "took": here}})
     if not session and mine:  # 이 터미널을 모를 때도 고른 기록과 같은 줄기의 턴만 붙인다
         chain, tags = _chains(root)
         session = {t for t in tags if chain(t) == chain(mine)} | {mine}
@@ -950,6 +963,9 @@ def build_context(root, source, now, session=None, unsure=False):
         )
     if borrowed:
         guidance += "\n방금 지운 대화가 남긴 기록이 없어, 같은 폴더의 다른 터미널 기록을 대신 넣었습니다. 이 작업을 이을지 먼저 사용자에게 물어보세요."
+    if took and took != here:
+        guidance += (f"\n이 작업은 처음에 다른 대화의 기록을 이어받아 시작했습니다: {took[0]} 의 \"{took[1]}\". "
+                     "그 일을 이어 온 것이면 이 기록부터 읽으세요.")
     guidance += "\n" + SEARCH_FIRST
     if "[내 제안]" in body:
         guidance += " [내 제안]은 승인된 일이 아니니 오너가 승인하기 전에는 실행하지 마세요."
@@ -1185,7 +1201,7 @@ def on_session_start(data):
             cleared = _cleared_chat(load_state(root), data.get("session_id"), chat)
             if cleared:  # Orca 채팅의 /clear. startup으로 오지만 자기 기록을 이어야 한다
                 source, session = "clear", _link(root, data.get("session_id"), cleared, orca=chat)
-            context = build_context(root, source, datetime.now(), session)
+            context = build_context(root, source, datetime.now(), session, sid=data.get("session_id"))
         if context:
             output["hookSpecificOutput"] = {"hookEventName": "SessionStart", "additionalContext": context}
     except Exception as e:  # /clear에서 기록을 못 넣었다면 지금 알려야 한다
@@ -2447,7 +2463,7 @@ def test_bad_log_header_is_skipped():
 def test_session_start_reports_failure_immediately():
     root = _project()
     log_error(root, ValueError("예전오류"))
-    old, globals()["build_context"] = build_context, lambda *a: 1 / 0
+    old, globals()["build_context"] = build_context, lambda *a, **k: 1 / 0
     try:
         out = _capture(on_session_start, {"cwd": str(root), "source": "clear"})
     finally:
@@ -3421,9 +3437,9 @@ def test_orca_chat_clear_gets_its_own_record():
         ctx = start("c2", "o-c")  # 체크포인트가 없으면 자기 턴만
         assert "c1요청" in ctx and not re.search("[ab]1(표식|요청)", ctx)  # 임시 폴더 이름에 a1이 들어가기도 한다
         ctx = start("new1", "o-new")  # 새로 연 채팅은 예전처럼 최신 기록과 다른 작업 목록을 받는다
-        assert "b1표식" in ctx and "다른 터미널" in ctx and "new1" not in load_state(root)
+        assert "b1표식" in ctx and "다른 터미널" in ctx and "from" not in load_state(root)["new1"]
         ctx = _with_entrypoint("cli", lambda: start("term1", "o-a"))  # Orca 안에서 연 터미널은 환경 변수만 물려받는다
-        assert "b1표식" in ctx and "term1" not in load_state(root)
+        assert "b1표식" in ctx and "from" not in load_state(root)["term1"]
     _with_entrypoint("orca", run)
     _with_entrypoint("cli", lambda: _in_chat("o-a", _stop, root, 47000, sid="term2"))
     assert "orca" not in load_state(root)["term2"]
@@ -3519,6 +3535,46 @@ def test_clear_without_a_checkpoint_keeps_to_its_own_turns():
     ctx = clear("dddd4444")  # 아무것도 남기지 않았다
     assert "B작업표식" in ctx and "다른 터미널 기록" in ctx and "물어보세요" in ctx
     assert "다른 터미널 기록" not in clear("aaaa1111")
+
+
+def test_clear_points_to_the_record_a_new_terminal_took_over():
+    """새 터미널이 남의 체크포인트를 이어받아 일하다 자기 체크포인트 없이 /clear 하면, 그 위치를 알려 준다. 본문은 다시 넣지 않는다."""
+    def run(clear):
+        root, title = _project(), "## 2026-11-09 14:20 checkpoint tokens=1 session=bbbb2222"
+        _two_terminals(root)
+        log = str(root / DIR / "logs" / "2026-11-09.md")
+        start = lambda sid, source: _given(_capture(on_session_start, {"cwd": str(root), "source": source, "session_id": sid}))
+        ctx = start("n1", "startup")
+        assert "B작업표식" in ctx and "이어받아 시작" not in ctx
+        for old, new in (("n1", "n2"), ("n2", "n3")):  # 두 번 연달아 지워도 찾는다
+            _stop(root, 47000, sid=old, prompt=f"{old}요청")
+            ctx = clear(root, start, old, new)
+            assert f"{old}요청" in ctx and "이어받아 시작" in ctx and log in ctx and title in ctx and "B작업표식" not in ctx, ctx
+        (root / DIR / ".pending-checkpoint-n3.md").write_text("### 다음 액션\nn3표식\n")
+        _stop(root, 47000, sid="n3")
+        ctx = clear(root, start, "n3", "n4")
+        assert "n3표식" in ctx and "이어받아 시작" not in ctx  # 자기 체크포인트가 생기면 그것이 최신이다
+
+    def terminal(root, start, old, new):
+        _capture(on_session_end, {"cwd": str(root), "session_id": old, "reason": "clear"})
+        return start(new, "clear")
+    run(terminal)
+    _with_entrypoint("orca", lambda: _in_chat("o-n", run, lambda root, start, old, new: start(new, "startup")))
+
+
+def test_clear_does_not_point_to_a_missing_or_repeated_record():
+    root = _project()
+    _write_log(root, "2026-11-08", CKPT.replace("2026-11-09", "2026-11-08"))
+    start = lambda sid, source: _given(_capture(on_session_start, {"cwd": str(root), "source": source, "session_id": sid}))
+    clear = lambda old, new: _capture(on_session_end, {"cwd": str(root), "session_id": old, "reason": "clear"}) or start(new, "clear")
+    start("n1", "startup")
+    ctx = clear("n1", "n2")  # 한 마디도 하지 않아 같은 기록이 다시 들어온다
+    assert "체크포인트 본문표식" in ctx and "이어받아 시작" not in ctx
+    _stop(root, 47000, sid="n2", prompt="n2요청")
+    assert "이어받아 시작" in clear("n2", "n3")
+    (root / DIR / "logs" / "2026-11-08.md").unlink()  # keep_log_days로 지워졌다
+    ctx = clear("n3", "n4")
+    assert "n2요청" in ctx and "이어받아 시작" not in ctx
 
 
 def test_window_size_comes_from_config_then_hook_then_default():
