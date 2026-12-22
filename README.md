@@ -9,12 +9,12 @@ Long tasks outlive a single context window. Waiting for auto-compact means summa
 ```
 /leneu-init                        once per project
   ... work as usual ...            turns and checkpoints are recorded for you
-"/clear is recommended"            the plugin suggests it, you decide when
+"새 대화 시작 추천 (/clear)"        the plugin suggests it, you decide when
 /clear
 .                                  any short input, and work continues
 ```
 
-> **Status: 0.5.3, early.** The hooks, checkpoints and resume logic are covered by a self-test. The full interactive flow (checkpoint, `/clear`, `.`, `/compact`, interrupt) has been run in a real session in the default permission mode, but not yet in auto mode or over a long real-world trial. Please report anything odd.
+> **Status: 0.5.4, early.** The hooks, checkpoints and resume logic are covered by a self-test. The full interactive flow (checkpoint, `/clear`, `.`, `/compact`, interrupt) has been run in a real session in the default permission mode, but not yet in auto mode or over a long real-world trial. Please report anything odd.
 
 ## Contents
 
@@ -70,7 +70,7 @@ claude --plugin-dir ./leneu-session
                                 extra turn and replies "체크포인트 저장"
                                 ("checkpoint saved")
 
-  past 30% of the window        the checkpoint reply also recommends /clear
+  past 30% of the window        it answers "체크포인트 저장 · 새 대화 시작 추천 (/clear)"
 
   > /clear                      you type this, at a point that suits you
 
@@ -109,7 +109,7 @@ Done criteria keep a resumed session from stopping early or running past the goa
 |---|---|
 | `/clear` | The latest checkpoint or handoff, plus the turns after it |
 | New session | The same, with its age. If it's over 24 hours old, Claude asks whether to continue before acting on it. If other terminals in the same folder saved checkpoints in the last 24 hours, they're listed in one line each and Claude asks which to continue |
-| After compaction | The latest checkpoint and the turns after it, to restore decisions and dead ends the summary may have dropped. Claude carries on without briefing you |
+| After compaction | This chat's latest checkpoint and the turns after it, to restore decisions and dead ends the summary may have dropped. Claude carries on without briefing you. A chat with no record of its own gets nothing. A forked chat gets the original chat's record (or the folder's newest, if the original is unknown), marked as possibly another chat's |
 | Resume or fork | Nothing, since the conversation is already present |
 | `claude -p` | Nothing. Turns are still logged, but no checkpoints are requested |
 
@@ -252,14 +252,15 @@ Logs split by day and are never rewritten. Each turn keeps up to 400 characters 
 
 ## How it works
 
-One Python script, five hooks.
+One Python script, six hooks.
 
 | Hook | Fires when | What it does |
 |---|---|---|
 | `Stop` | Each turn ends | Logs new turns, moves a finished checkpoint into the log, and asks for a new checkpoint when one is due and no background subagent is running |
 | `SessionStart` | A session starts | Recovers a checkpoint left behind by an interrupted session, prunes old logs if configured, injects the context from the table above, reports hook errors, and enables new git worktrees |
 | `PreToolUse` (`Write`) | Before a file write | Auto-approves only the plugin's own checkpoint and handoff files. In secure mode, masks their content first and asks when it finds a confidentiality marker |
-| `PreCompact` | Before compaction | Notes the context size, idle time and where the uncompacted transcript lives. The summary itself is left to Claude Code |
+| `PreCompact` | Before compaction | Measures the context size and idle time. The summary itself is left to Claude Code |
+| `PostCompact` | After compaction finishes | Logs those numbers and where the uncompacted transcript lives. A compaction that failed or was cancelled is not logged |
 | `SessionEnd` | A session ends, including `/clear` | Logs a turn you interrupted with Esc, which `Stop` never saw |
 
 Some design decisions worth knowing:
@@ -274,6 +275,8 @@ Some design decisions worth knowing:
 - **Hooks never block your work.** Every failure is caught, logged and reported later, and the script always exits 0. A failed `/clear` restore is reported right away.
 - **A malformed transcript doesn't stop recording.** The read position is saved even when a step fails, so the same turns aren't logged repeatedly.
 - **If the read position is unknown, only the last turn is logged.** This covers a damaged state file, turning the plugin on mid-session, and forks. Logs can't be edited, so a missing turn is better than duplicated or unwanted ones.
+- **Only the new part of the transcript is read.** The script saves where it stopped and reads from there. If the entry at that position isn't the one it saved, it reads the whole file again.
+- **Sessions that end at the same time don't lose state.** The folder is locked only while saving, and each session updates only its own entry in the latest state. If the lock can't be taken within 0.5 seconds, that save is skipped and reported as a hook error.
 - **The script waits briefly for the transcript.** The last response may not be on disk when `Stop` fires, so it waits up to 2 seconds. Otherwise token counts lag by a turn and results come out empty.
 - **Git worktrees are handled for you.** The folder is gitignored and so missing from new worktrees. If the main checkout has the plugin on, a new worktree gets its own folder and a copy of the config. Worktrees don't share logs.
 - **The project is found by walking up from the working directory,** stopping at the nearest `.git` or your home folder. The home folder itself is never used, even if a `.leneu-session/` folder exists there.

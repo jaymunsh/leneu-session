@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""leneu-session 훅 (Stop / PreCompact / SessionStart / PreToolUse 공용).
+"""leneu-session 훅 공용 (Stop / PreCompact / PostCompact / SessionStart / SessionEnd / PreToolUse).
 
 자기검증: python3 session_hook.py --selftest
 """
@@ -18,10 +18,15 @@ from datetime import datetime, timedelta, timezone
 from fnmatch import fnmatch
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:  # Windows. 잠그지 않아도 다시 읽고 자기 칸만 고친다
+    fcntl = None
+
 
 DIR = ".leneu-session"
 DEFAULTS = {"context_window": 1000000, "clear_recommend_pct": 30, "checkpoint_every_pct": 5, "keep_log_days": 0, "keep_handoffs": 0}
-MAX_SESSIONS = 20
+LOCK_WAIT = 0.5  # 상태 저장은 몇 ms면 끝난다. 이보다 오래 잠겨 있으면 저장을 포기한다
 MAX_DEFER = 8  # 완료 알림이 끝내 안 오는 작업을 이 횟수의 Stop까지만 기다린다
 PENDING = ".pending-checkpoint.md"  # 세션을 모를 때(예전 버전, 테스트) 쓰는 이름
 PENDING_OF = re.compile(r"^\.pending-checkpoint-([\w-]{1,8})\.md$")
@@ -116,17 +121,46 @@ def load_state(root):
     }
 
 
-def save_state(root, state):
-    """세션은 최근 것만 남기고, 쓰다가 죽어도 깨지지 않게 교체한다."""
-    state = dict(list(state.items())[-MAX_SESSIONS:])
-    fd, tmp = tempfile.mkstemp(dir=root / DIR, prefix=".state-")
+def _lock(root):
+    """상태 폴더를 잠근 fd. 닫으면 풀리고, 훅이 도중에 죽어도 풀린다. 못 잠그면 None."""
+    fd = os.open(root / DIR, os.O_RDONLY)
+    deadline = time.monotonic() + LOCK_WAIT
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                return None
+            time.sleep(0.01)
+        except OSError:  # 잠금을 지원하지 않는 디스크. 예전처럼 잠그지 않고 저장한다
+            return fd
+
+
+def save_state(root, changed):
+    """바뀐 세션 칸만 최신 상태에 덮어쓴다. 같은 폴더의 다른 세션이 그 사이 저장한 것을 지우지 않는다.
+    쓰다가 죽어도 깨지지 않게 교체한다. 끝내 못 잠그면 저장하지 않는다. 다음 턴에 한 번 더 적힐 수 있지만 남의 칸은 안전하다."""
+    lock = _lock(root) if fcntl else None
+    if fcntl and lock is None:
+        log_error(root, TimeoutError(f"상태 파일 잠금을 {LOCK_WAIT}초 안에 얻지 못해 저장하지 못했습니다"))
+        return
     try:
-        with os.fdopen(fd, "w") as f:
-            json.dump(state, f)
-        os.replace(tmp, root / DIR / ".state.json")
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
+        state = load_state(root)
+        for sid, sess in changed.items():
+            state.pop(sid, None)
+            state[sid] = sess  # 최근에 쓴 세션이 뒤에 온다
+        fd, tmp = tempfile.mkstemp(dir=root / DIR, prefix=".state-")
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(state, f)
+            os.replace(tmp, root / DIR / ".state.json")
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+    finally:
+        if lock is not None:
+            os.close(lock)
 
 
 def log_error(root, exc):
@@ -139,20 +173,35 @@ def log_error(root, exc):
         pass
 
 
-def load_transcript(path):
-    p = Path(path or "")
-    if not p.is_file():
-        return []
+def _read_from(path, start):
+    """대화 기록을 start 바이트부터 읽어 (항목들, 다음에 읽을 위치)를 준다. 항목의 "_pos"는 그 줄이 시작하는 위치다."""
     out = []
-    with p.open(encoding="utf-8", errors="replace") as f:  # splitlines는 문자열 속 U+2028에서도 끊는다
+    if not path or not Path(path).is_file():
+        return out, start
+    with open(path, "rb") as f:
+        f.seek(start)
         for line in f:
             try:
-                e = json.loads(line)
+                e = json.loads(line.decode("utf-8", "replace"))
             except ValueError:
-                continue
+                if not line.endswith(b"\n"):  # 아직 쓰는 중인 줄. 다음에 이 줄부터 다시 읽는다
+                    break
+                e = None
             if isinstance(e, dict):
+                e["_pos"] = start
                 out.append(e)
-    return out
+            start += len(line)
+    return out, start
+
+
+def load_new(path, sess):
+    """지난번 마지막 항목(커서)부터 읽는다. 기록이 짧아졌거나 그 자리에 커서가 없으면 전체를 읽는다."""
+    pos, cursor = sess.get("pos"), sess.get("cursor")
+    if cursor and isinstance(pos, int) and pos > 0:
+        entries, end = _read_from(path, pos)
+        if entries and entries[0]["_pos"] == pos and entries[0].get("uuid") == cursor:
+            return entries, end
+    return _read_from(path, 0)
 
 
 def _message(entry):
@@ -169,16 +218,17 @@ def _last_main_text(entries):
     return None
 
 
-def load_settled(path, message, wait=None):
+def load_settled(path, message, sess=None, wait=None):
     """Stop 시점에 마지막 응답이 아직 transcript에 안 쓰였을 수 있어 잠깐 기다린다.
     늦게 읽으면 토큰 수가 한 턴 밀리고 결과가 비어서 기록된다."""
-    entries = load_transcript(path)
+    entries, end = load_new(path, sess or {})
     if not message:
         return entries
     deadline = time.monotonic() + (FLUSH_WAIT if wait is None else wait)
     while _last_main_text(entries) != message.strip() and time.monotonic() < deadline:
         time.sleep(0.05)
-        entries = load_transcript(path)
+        more, end = _read_from(path, end)
+        entries += more
     return entries
 
 
@@ -197,6 +247,15 @@ def context_tokens(entries):
         if total > 0:  # 합성 오류 메시지는 usage가 0이다
             return total
     return None
+
+
+def _tokens(entries, sess):
+    """새로 읽은 부분에 토큰 수가 없으면 지난번에 본 값을 쓴다."""
+    tokens = context_tokens(entries)
+    if tokens is None:
+        return sess.get("tokens")
+    sess["tokens"] = tokens
+    return tokens
 
 
 def _text(content):
@@ -379,18 +438,18 @@ CHECKPOINT_SECTIONS = (
 
 def checkpoint_reason(root, recommend_clear, session=None, bot=False):
     """화면에 그대로 보이므로 짧게 쓴다."""
+    answer = "체크포인트 저장"
+    if recommend_clear:  # 봇 채팅에는 /clear를 칠 사람이 없다
+        answer += " · 새 대화 시작 추천" + ("" if bot else " (/clear)")
     lines = [
         f"leneu-session 체크포인트 시점입니다. 다른 작업 없이 {pending_path(root, session)} 하나만 Write로 쓰고 "
-        "'체크포인트 저장'이라고만 답하세요.",
+        f"'{answer}'라고만 답하세요.",
         "### 헤더로 아래 순서대로, 해당 없는 항목은 빼고 6000자 이내, 비밀값 없이 씁니다: " + CHECKPOINT_SECTIONS,
     ]
     if load_secure(root):
         lines.append(SECURE_WRITER_NOTE)
-    if recommend_clear and bot:  # 봇 채팅에는 /clear를 칠 사람이 없다. new-chat은 오너가 요청할 때만 쓴다
-        lines.append("답 끝에 '컨텍스트가 커졌습니다. 작업이 일단락되면 \"새로 시작해줘\"라고 말씀해 주세요. "
-                     "새 채팅에서 이어서 진행합니다.'를 붙이세요. new-chat을 직접 실행하지는 마세요.")
-    elif recommend_clear:
-        lines.append("답 끝에 '컨텍스트가 커졌습니다. 작업이 일단락되면 /clear를 권합니다.'를 붙이세요.")
+    if recommend_clear and bot:
+        lines.append("new-chat은 직접 실행하지 말고, 오너가 \"새로 시작해줘\"처럼 말할 때만 실행하세요.")
     return "\n".join(lines)
 
 
@@ -464,7 +523,7 @@ def _bot_home(root, data):
             state.setdefault(sid, {})["home"] = True
         else:
             state[sid].pop("home")
-        save_state(root, state)
+        save_state(root, {sid: state[sid]})
     return home
 
 
@@ -518,18 +577,16 @@ def on_stop(data):
     transcript = data.get("transcript_path") or ""
     active = bool(data.get("stop_hook_active"))
     message = data.get("last_assistant_message")
-    entries = load_settled(transcript, message)
-
     state = load_state(root)
-    sess = state.pop(sid, {})
-    state[sid] = sess  # 최근 사용한 세션을 뒤로 보내 오래된 것부터 지워지게 한다
+    sess = state.setdefault(sid, {})
+    entries = load_settled(transcript, message, sess)
 
     output = None
     try:
         # 체크포인트 지시는 첨부로 들어와 턴이 아니다. 그 사이 사용자가 입력한 메시지는 여기서 남겨야 한다
         _record_turns(root, entries, sess, message, now, sid)
 
-        tokens = context_tokens(entries)
+        tokens = _tokens(entries, sess)
         consume_pending(root, tokens, sid, transcript, now)
         handoff = latest_handoff(root, _lineage(root, sid, state))
         handoff_id = str(handoff[1]) + str(handoff[1].stat().st_mtime) if handoff else None
@@ -560,7 +617,7 @@ def on_stop(data):
                     }}
     finally:  # 커서를 못 남기면 다음 Stop마다 같은 턴이 다시 쌓이고 같은 오류가 반복된다
         _move_cursor(entries, sess)
-        save_state(root, state)
+        save_state(root, {sid: sess})
     if output:
         print(json.dumps(output, ensure_ascii=False))
 
@@ -577,7 +634,7 @@ def _record_turns(root, entries, sess, message, now, sid=None):
 def _move_cursor(entries, sess):
     for e in reversed(entries):  # 끝에는 uuid 없는 메타 항목이 올 수 있다
         if e.get("uuid"):
-            sess["cursor"] = e["uuid"]
+            sess["cursor"], sess["pos"] = e["uuid"], e["_pos"]
             return
 
 
@@ -587,20 +644,19 @@ def on_session_end(data):
     root = find_root(data.get("cwd"))
     if root is None:
         return
-    entries = load_transcript(data.get("transcript_path"))
-    state = load_state(root)
     sid = data.get("session_id") or "?"
-    sess = state.pop(sid, {})
-    state[sid] = sess
+    if data.get("reason") == "clear":  # 바로 뒤 SessionStart(clear)가 이 세션의 기록을 고르게 한다.
+        # 이 훅은 1.5초 뒤 취소되고 플러그인 timeout으로는 못 늘린다 (2026-12-22 실측). 그래서 가장 먼저 쓴다
+        (root / DIR / ".cleared").write_text(sid)
+    sess = load_state(root).get(sid, {})
+    entries, _ = load_new(data.get("transcript_path"), sess)
     try:
         _record_turns(root, entries, sess, None, datetime.now(), sid)
         # 체크포인트를 쓰자마자 끝내면 옮길 Stop이 없다. 다음 세션이 옮기면 주인을 모른다
-        consume_pending(root, context_tokens(entries), sid, data.get("transcript_path"), datetime.now())
-        if data.get("reason") == "clear":  # 바로 뒤 SessionStart(clear)가 이 세션의 기록을 고르게 한다
-            (root / DIR / ".cleared").write_text(sid)
+        consume_pending(root, _tokens(entries, sess), sid, data.get("transcript_path"), datetime.now())
     finally:
         _move_cursor(entries, sess)
-        save_state(root, state)
+        save_state(root, {sid: sess})
 
 
 def _sections(text):
@@ -648,10 +704,12 @@ def latest_handoff(root, sessions=None):
     return datetime.fromtimestamp(path.stat().st_mtime).replace(second=0, microsecond=0), path
 
 
-def _latest_source(root, session=None):
+def _latest_source(root, session=None, own_only=False):
     """복귀에 쓸 최신 기록: (시각, 본문, 경로). 같은 분이면 사람이 요청한 handoff가 우선이다.
-    세션을 알면 그 세션의 체크포인트를, 없으면 가장 최근 것을 쓴다."""
-    checkpoint = (latest_checkpoint(root, session) if session else None) or latest_checkpoint(root)
+    세션을 알면 그 세션의 체크포인트를, 없으면 가장 최근 것을 쓴다(own_only면 쓰지 않는다)."""
+    checkpoint = latest_checkpoint(root, session)
+    if checkpoint is None and session and not own_only:
+        checkpoint = latest_checkpoint(root)
     handoff = latest_handoff(root, session)
     if handoff and (not checkpoint or handoff[0] >= checkpoint[0]):
         return handoff[0], handoff[1].read_text(errors="replace"), handoff[1]
@@ -716,12 +774,53 @@ def other_work(root, mine, now):
     return sorted(v for k, v in latest.items() if k != own)
 
 
-def build_context(root, source, now, session=None):
+def _has_record(root, session):
+    return bool(latest_checkpoint(root, session) or latest_handoff(root, session))
+
+
+def _fork_origin(path):
+    """(복제된 대화인가, 원래 세션 id). Claude Code는 복사한 항목에 forkedFrom을 남긴다. Orca가 복제한 대화에는
+    없을 때도 있어 "(fork)" 이름으로도 안다 (2026-12-22 실제 기록: 복제 8개 중 2개가 forkedFrom 없음)."""
+    forked = False
+    try:
+        with open(path or "", "rb") as f:
+            for line in f:
+                if b'"forkedFrom"' not in line and b"(fork)" not in line:
+                    continue
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(e, dict):
+                    continue
+                origin = e.get("forkedFrom")
+                if isinstance(origin, dict) and isinstance(origin.get("sessionId"), str):
+                    return True, origin["sessionId"]
+                forked = forked or e.get("type") == "custom-title" and str(e.get("customTitle")).endswith("(fork)")
+    except OSError:
+        pass
+    return forked, None
+
+
+def compact_context(root, data, now):
+    """압축된 대화에는 자기 줄기의 기록만 되살린다. 남의 기록을 '압축 전 기록'이라고 넣으면 남의 일을 이어서 한다.
+    복제된 대화만 원래 대화의 기록을, 원래 대화를 모르면 최신 기록을 쓰되 그렇다고 밝힌다."""
+    state = load_state(root)
+    session, unsure = _lineage(root, data.get("session_id"), state), False
+    if session and not _has_record(root, session):
+        unsure, origin = _fork_origin(data.get("transcript_path"))
+        if not unsure:
+            return None
+        session = session + _lineage(root, origin, state) if origin else None
+    return build_context(root, "compact", now, session, unsure)
+
+
+def build_context(root, source, now, session=None, unsure=False):
     if source not in ("clear", "startup", "compact", "new-chat"):
         return None
-    if session and not latest_checkpoint(root, session) and not latest_handoff(root, session):
+    if source != "compact" and session and not _has_record(root, session):
         session = None  # 체크포인트를 남긴 적 없는 세션이면 가장 최근 기록과 그 뒤 모든 턴을 쓴다
-    latest = _latest_source(root, session)
+    latest = _latest_source(root, session, own_only=source == "compact")
     if source == "compact" and not latest:
         return None  # 턴 기록은 압축 요약이 이미 담고 있다
     since, body, path = latest or (None, "", None)
@@ -739,6 +838,7 @@ def build_context(root, source, now, session=None):
         guidance = (
             "leneu-session: 컨텍스트 압축 직후입니다. 아래는 압축 전 마지막 기록과 그 뒤의 턴으로, "
             "압축 요약에서 빠진 결정과 실패한 시도를 보완합니다. 브리핑하거나 다시 묻지 말고 하던 작업을 계속하세요. "
+            + ("이 대화는 복제된 것이라 다른 채팅 기록일 수 있습니다. 압축 요약과 다르면 요약을 따르세요. " if unsure else "") +
             f"전체 기록: {path}"
         )
     elif source == "new-chat":
@@ -825,7 +925,7 @@ def bot_context(root, data, now):
     source, sid = data.get("source"), data.get("session_id")
     state = load_state(root)
     if source == "compact":
-        return build_context(root, source, now, _lineage(root, sid, state)) if state.get(sid, {}).get("home") else None
+        return compact_context(root, data, now) if state.get(sid, {}).get("home") else None
     marker = root / DIR / NEW_CHAT
     if source != "startup" or not marker.exists():
         return None
@@ -834,7 +934,8 @@ def bot_context(root, data, now):
         return None
     # 홈 채팅인지 확인하지 못하면 넣지 않는다. 스레드가 홈의 작업을 이어받아 Slack에 올리는 것보다 이어받지 못하는 쪽이 낫다.
     # 표식은 남겨 뒤이어 열리는 진짜 홈 채팅이 가져가게 한다
-    if not _orca_home_now(root):
+    title = data.get("session_title")  # Orca가 붙인 이름. 없을 때만 Orca에 묻는다
+    if not (title == ORCA_HOME if title else _orca_home_now(root)):
         return None
     try:
         closed = marker.read_text().strip()
@@ -843,7 +944,7 @@ def bot_context(root, data, now):
         return None
     if sid:
         state.setdefault(sid, {}).update({"from": closed, "home": True})
-        save_state(root, state)
+        save_state(root, {sid: state[sid]})
     return build_context(root, "new-chat", now, _lineage(root, closed, state))
 
 
@@ -920,24 +1021,22 @@ def _lineage(root, sid, state=None, limit=10):
 
 
 def _closing_session(root, data):
-    """이 터미널의 세션들. /clear면 방금 닫힌 세션부터, 압축이면 지금 세션부터. 새로 시작하면 모른다."""
+    """이 터미널의 세션들. /clear면 방금 닫힌 세션부터. 새로 시작하면 모른다."""
     cleared = root / DIR / ".cleared"
     closed = cleared.read_text().strip() if cleared.exists() else None
     cleared.unlink(missing_ok=True)
     source, sid = data.get("source"), data.get("session_id")
-    if source == "compact":
-        return _lineage(root, sid)
     if source != "clear" or not closed:
         return None
     if sid:
         state = load_state(root)
         state.setdefault(sid, {})["from"] = closed
-        save_state(root, state)
+        save_state(root, {sid: state[sid]})
     return _lineage(root, closed)
 
 
 def on_session_start(data):
-    if is_noninteractive(_entrypoint()):
+    if is_noninteractive(_entrypoint()) or data.get("agent_id"):  # 서브에이전트가 압축돼도 온다. 본 대화의 일을 넘기지 않는다
         return
     ensure_worktree(data.get("cwd"))
     root = find_root(data.get("cwd"))
@@ -951,6 +1050,8 @@ def on_session_start(data):
         prune_logs(root, load_config(root), datetime.now())
         if bot:
             context = bot_context(root, data, datetime.now())
+        elif data.get("source") == "compact":
+            context = compact_context(root, data, datetime.now())
         else:
             context = build_context(root, data.get("source"), datetime.now(), _closing_session(root, data))
         if context:
@@ -971,20 +1072,37 @@ def on_session_start(data):
 
 @home_only
 def on_precompact(data):
-    """압축은 컨텍스트만 지우고 transcript는 남는다. 원본 위치와 압축 시점의 크기·방치 시간을 적는다.
-    5%/30% 기본값을 자료로 다시 정하기 위해서다 (2026-12-02 실측: 남아 있는 자동 압축 11건 모두 마지막 응답 54~55분 뒤).
-    stdout은 압축 요약의 지시문이 되므로 아무것도 출력하지 않는다. 요약은 Claude Code 기본 방식에 맡긴다."""
+    """압축 직전의 크기와 방치 시간을 재 둔다. 압축은 실패하거나 취소되기도 해서 (2026-12-22 실제 기록: 21건 중 5건)
+    로그에는 끝난 뒤 on_postcompact가 적는다. stdout은 압축 요약의 지시문이 되므로 아무것도 출력하지 않는다."""
     root = find_root(data.get("cwd"))
-    if root is None:
+    if root is None or data.get("agent_id"):  # 서브에이전트의 압축은 이 대화의 압축이 아니다
         return
-    now = datetime.now()
-    trigger = data.get("trigger", "?")
+    sid = data.get("session_id") or "?"
+    sess = load_state(root).get(sid, {})
     try:
-        entries = load_transcript(data.get("transcript_path"))
-        tokens, idle = context_tokens(entries), _idle_minutes(entries, datetime.now(timezone.utc))
+        entries, _ = load_new(data.get("transcript_path"), sess)
+        measured = {"tokens": _tokens(entries, sess), "idle": _idle_minutes(entries, datetime.now(timezone.utc))}
     except Exception:  # 계측이 실패해도 압축 기록은 남긴다
-        tokens = idle = None
-    metrics = "".join(f" {k}={v}" for k, v in (("trigger", trigger), ("tokens", tokens), ("idle", idle)) if v is not None)
+        measured = {}
+    sess["compacting"] = measured
+    save_state(root, {sid: sess})
+
+
+@home_only
+def on_postcompact(data):
+    """끝난 압축을 적는다. 압축은 컨텍스트만 지우고 transcript는 남으므로 원본 위치와 압축 직전의 크기·방치 시간을 남긴다.
+    5%/30% 기본값을 자료로 다시 정하기 위해서다."""
+    root = find_root(data.get("cwd"))
+    if root is None or data.get("agent_id"):
+        return
+    sid = data.get("session_id") or "?"
+    sess = load_state(root).get(sid, {})
+    measured = sess.pop("compacting", None)
+    if not isinstance(measured, dict):  # 이미 적은 압축이다
+        return
+    save_state(root, {sid: sess})
+    now, trigger = datetime.now(), data.get("trigger", "?")
+    metrics = "".join(f" {k}={v}" for k, v in {"trigger": trigger, **measured}.items() if v is not None)
     append_log(root, (
         f"\n## {now:%Y-%m-%d %H:%M} compact{metrics}\n"
         f"**메모:** 컨텍스트 압축({trigger}). 압축 전 원본: {data.get('transcript_path', '?')}\n"
@@ -1163,6 +1281,7 @@ HANDLERS = {
     "SessionStart": on_session_start,
     "PreToolUse": on_pre_tool_use,
     "PreCompact": on_precompact,
+    "PostCompact": on_postcompact,
     "SessionEnd": on_session_end,
 }
 
@@ -1267,11 +1386,12 @@ def test_state_broken_returns_empty():
     assert load_state(root) == {}
 
 
-def test_state_keeps_recent_sessions_only():
+def test_state_keeps_every_session():
+    """오래 쉰 세션도 돌아오면 이어서 기록해야 한다. 세션 하나가 약 200바이트라 지우지 않는다."""
     root = _project()
-    save_state(root, {f"s{i}": {"seen": i} for i in range(30)})
-    state = load_state(root)
-    assert len(state) == 20 and "s29" in state and "s0" not in state
+    for i in range(30):
+        save_state(root, {f"s{i}": {"seen": i}})
+    assert len(load_state(root)) == 30
 
 
 def test_log_error_writes_to_file():
@@ -1404,11 +1524,11 @@ def test_append_log_by_date_appends_only():
     assert append_log(root, "셋\n", datetime(2026, 11, 10)).name == "2026-11-10.md"
 
 
-def test_load_transcript_skips_broken_lines():
+def test_read_from_skips_broken_lines():
     p = Path(tempfile.mkdtemp()) / "t.jsonl"
     p.write_text('{"type":"user"}\n{broken\n\n[1]\n')
-    assert load_transcript(str(p)) == [{"type": "user"}]
-    assert load_transcript("") == [] and load_transcript("/nonexistent") == []
+    assert _read_from(str(p), 0) == ([{"type": "user", "_pos": 0}], p.stat().st_size)
+    assert _read_from("", 0) == ([], 0) and _read_from("/nonexistent", 0) == ([], 0)
 
 
 CFG = {"context_window": 1000000, "clear_recommend_pct": 30, "checkpoint_every_pct": 10}
@@ -1663,10 +1783,16 @@ def _raw(fn, *args):
     return buf.getvalue()
 
 
-def test_on_precompact_records_without_affecting_lookup():
+def _compact(root, sid, trigger, transcript, **more):
+    """끝까지 간 압축 한 번. 두 훅이 출력한 글을 돌려준다."""
+    data = {"cwd": str(root), "session_id": sid, "trigger": trigger, "transcript_path": transcript, **more}
+    return _raw(on_precompact, data) + _raw(on_postcompact, data)
+
+
+def test_on_postcompact_records_without_affecting_lookup():
     root = _project()
     _write_log(root, "2026-11-09", CKPT)
-    _raw(on_precompact, {"cwd": str(root), "trigger": "auto", "transcript_path": "/tmp/t.jsonl"})
+    _compact(root, "s1", "auto", "/tmp/t.jsonl")
     text = _log_text(root)
     assert " compact" in text and "/tmp/t.jsonl" in text and "auto" in text
     assert "체크포인트 본문표식" in latest_checkpoint(root)[1]
@@ -1677,7 +1803,7 @@ def test_precompact_leaves_compaction_summary_to_claude_code():
     """압축 요약은 Claude Code 기본 방식에 맡긴다 (2026-12-02 결정: 양식 지정의 효과를 재지 않았다).
     PreCompact의 stdout은 요약 지시문이 되므로 아무것도 내지 않는다."""
     root = _project()
-    assert _raw(on_precompact, {"cwd": str(root), "trigger": "auto", "transcript_path": "/tmp/t.jsonl"}) == ""
+    assert _compact(root, "s1", "auto", "/tmp/t.jsonl") == ""
     assert " compact" in _log_text(root)
 
 
@@ -1687,7 +1813,7 @@ def test_compact_header_records_tokens_and_idle_minutes():
     t = root / "t.jsonl"
     then = (datetime.now(timezone.utc) - timedelta(minutes=55)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
     t.write_text(json.dumps(dict(_assistant("답", usage={"input_tokens": 253586}), uuid="a1", timestamp=then)) + "\n")
-    _raw(on_precompact, {"cwd": str(root), "trigger": "auto", "transcript_path": str(t)})
+    _compact(root, "s1", "auto", str(t))
     header = next(l for l in _log_text(root).splitlines() if " compact" in l)
     assert "trigger=auto" in header and "tokens=253586" in header and re.search(r"idle=5[45]\b", header)
 
@@ -2148,10 +2274,10 @@ def test_stop_recovers_from_wrong_shape_state():
         assert load_state(root)["s1"]["last_ckpt"] == 47000
 
 
-def test_load_transcript_keeps_unicode_line_separators():
+def test_read_from_keeps_unicode_line_separators():
     p = Path(tempfile.mkdtemp()) / "t.jsonl"
     _append(p, _user("앞 뒤"), _user("가\u0085나"), ensure_ascii=False)
-    assert [e["message"]["content"] for e in load_transcript(str(p))] == ["앞 뒤", "가\u0085나"]
+    assert [e["message"]["content"] for e in _read_from(str(p), 0)[0]] == ["앞 뒤", "가\u0085나"]
 
 
 def test_stop_first_sight_logs_only_last_turn():
@@ -2825,6 +2951,261 @@ def test_hooks_json_runs_bash_hook_only_for_new_chat():
     by_matcher = {h["matcher"]: h["hooks"] for h in hooks["PreToolUse"]}
     assert set(by_matcher) == {"Write", "Bash"} and "if" not in by_matcher["Write"][0]
     assert by_matcher["Bash"][0]["if"] == "Bash(*bot new-chat*)"
+
+
+# ---- 0.5.4: 압축 뒤 복구
+
+def _compacted(root, sid, *entries):
+    """entries가 담긴 대화가 압축된 직후의 SessionStart. 넣은 글을 돌려준다(없으면 빈 글)."""
+    t = root / f"t-{sid}.jsonl"
+    _append(t, *entries)
+    out = _capture(on_session_start, {"cwd": str(root), "source": "compact", "session_id": sid, "transcript_path": str(t)})
+    return out["hookSpecificOutput"]["additionalContext"] if out else ""
+
+
+def test_compact_never_takes_another_terminals_record():
+    root = _project()
+    _two_terminals(root)
+    assert _compacted(root, "cccc3333-x", _user("내요청")) == ""
+    ctx = _compacted(root, "aaaa1111-x", _user("내요청"))
+    assert "A작업표식" in ctx and "B작업표식" not in ctx and "다른 채팅" not in ctx
+
+
+def test_compact_with_only_a_handoff_ignores_newer_checkpoint_of_others():
+    root = _project()
+    _two_terminals(root)
+    _handoff(root, "handoff-20261109-1400-cccc3333.md", "C인계표식", datetime(2026, 11, 9, 14, 0))
+    ctx = _compacted(root, "cccc3333-x", _user("내요청"))
+    assert "C인계표식" in ctx and "B작업표식" not in ctx and "A작업표식" not in ctx
+
+
+def test_compact_in_forked_chat_uses_the_original_chats_record_and_says_so():
+    root = _project()
+    _two_terminals(root)  # 더 새 기록은 bbbb2222의 것이다
+    copied = dict(_user("복사된요청"), forkedFrom={"sessionId": "aaaa1111-x", "messageUuid": "m"})
+    ctx = _compacted(root, "ffff6666-x", copied)
+    assert "A작업표식" in ctx and "B작업표식" not in ctx and "다른 채팅 기록일 수 있" in ctx
+
+
+def test_compact_in_forked_chat_of_unknown_origin_labels_the_record():
+    root = _project()
+    _two_terminals(root)
+    ctx = _compacted(root, "ffff6666-x", _user("요청"), {"type": "custom-title", "customTitle": "Home (fork)"})
+    assert "B작업표식" in ctx and "다른 채팅 기록일 수 있" in ctx
+
+
+def test_compact_of_a_subagent_does_not_get_the_main_chats_record():
+    root = _project()
+    _two_terminals(root)
+    data = {"cwd": str(root), "source": "compact", "session_id": "aaaa1111-x"}
+    assert _capture(on_session_start, data) and _capture(on_session_start, dict(data, agent_id="sub1")) is None
+
+
+# ---- 0.5.4: 늘어난 부분만 읽기
+
+def _reads(fn):
+    """fn이 도는 동안 대화 기록을 읽기 시작한 위치들."""
+    starts, real = [], _read_from
+    globals()["_read_from"] = lambda path, start: starts.append(start) or real(path, start)
+    try:
+        fn()
+    finally:
+        globals()["_read_from"] = real
+    return starts
+
+
+def test_stop_reads_only_what_was_added():
+    root = _project()
+    _stop(root, 47000, prompt="첫째")
+    pos = load_state(root)["s1"]["pos"]
+    assert pos > 0
+    assert _reads(lambda: _stop(root, 48000, prompt="둘째")) == [pos]
+    text = _log_text(root)
+    assert text.count("첫째") == 1 and text.count("둘째") == 1 and load_state(root)["s1"]["pos"] > pos
+
+
+def test_waiting_for_the_last_reply_does_not_reread_the_transcript():
+    root = _project()
+    _stop(root, 47000, prompt="첫째")
+    t = root / "t-s1.jsonl"
+    late = json.dumps(dict(_assistant("늦은 답", usage=USAGE), uuid="z2"), ensure_ascii=False).encode() + b"\n"
+    _append(t, dict(_user("둘째"), uuid="z1"))
+
+    def write_in_pieces():  # 한 줄이 두 번에 나뉘어 쓰여도, 한글 중간에서 끊겨도 잃지 않는다
+        cut = late.index("늦".encode()) + 1
+        with t.open("ab") as f:
+            f.write(late[:cut])
+            f.flush()
+            time.sleep(0.15)
+            f.write(late[cut:])
+
+    threading.Timer(0.15, write_in_pieces).start()
+    starts = _reads(lambda: _capture(on_stop, {"cwd": str(root), "session_id": "s1", "transcript_path": str(t),
+                                               "last_assistant_message": "늦은 답"}))
+    assert len(starts) > 2 and starts == sorted(starts) and starts[0] > 0 and starts[1] > starts[0], starts
+    assert _log_text(root).count("**결과:** 늦은 답") == 1 and load_state(root)["s1"]["cursor"] == "z2"
+
+
+def test_stop_falls_back_to_full_read_when_position_is_wrong():
+    for spoil in (lambda s: s.update(pos=7), lambda s: s.update(pos=10**9), lambda s: s.update(pos="x"), lambda s: s.pop("pos")):
+        root = _project()
+        for prompt in ("첫째", "둘째"):
+            _stop(root, 47000, prompt=prompt)
+        sess = load_state(root)["s1"]
+        spoil(sess)
+        save_state(root, {"s1": sess})
+        _stop(root, 48000, prompt="셋째")
+        text = _log_text(root)
+        assert all(text.count(p) == 1 for p in ("첫째", "둘째", "셋째")), text
+
+
+def test_stop_survives_a_transcript_that_got_shorter():
+    root = _project()
+    for prompt in ("첫째", "둘째"):
+        _stop(root, 47000, prompt=prompt)
+    (root / "t-s1.jsonl").write_text("")
+    _stop(root, 48000, prompt="새로")
+    text = _log_text(root)
+    assert text.count("첫째") == 1 and text.count("새로") == 1
+
+
+def test_tokens_are_remembered_when_nothing_new_has_usage():
+    root = _project()
+    _stop(root, 47000)
+    (root / ".leneu-session" / ".pending-checkpoint-s1.md").write_text("### 다음 액션\n일\n")
+    t = root / "t-s1.jsonl"
+    _append(t, {"type": "system", "uuid": "sys1"})
+    _capture(on_stop, {"cwd": str(root), "session_id": "s1", "transcript_path": str(t)})
+    (root / ".leneu-session" / ".pending-checkpoint-s1.md").write_text("### 다음 액션\n일\n")
+    on_session_end({"cwd": str(root), "session_id": "s1", "transcript_path": str(t)})
+    assert _log_text(root).count("checkpoint tokens=47000 session=s1") == 2
+
+
+def test_clear_mark_is_written_before_anything_slow():
+    """SessionEnd는 1.5초 뒤 취소된다(플러그인 timeout으로 못 늘린다. 2026-12-22 실측). 이어받을 표시가 먼저다."""
+    root = _project()
+    old, globals()["_read_from"] = _read_from, lambda *a: (_ for _ in ()).throw(MemoryError("취소됨"))
+    try:
+        on_session_end({"cwd": str(root), "session_id": "s1", "transcript_path": __file__, "reason": "clear"})
+        assert False, "읽기 실패는 main까지 올라가야 한다"
+    except MemoryError:
+        pass
+    finally:
+        globals()["_read_from"] = old
+    assert (root / ".leneu-session" / ".cleared").read_text() == "s1"
+
+
+# ---- 0.5.4: 상태 유실
+
+def test_stop_keeps_what_other_sessions_saved_meanwhile():
+    root = _project()
+    _stop(root, 47000)
+    real = load_settled
+
+    def slow(*a, **kw):  # 답을 기다리는 사이 다른 터미널의 Stop이 끝난다
+        save_state(root, {"other": {"last_ckpt": 5}})
+        return real(*a, **kw)
+    globals()["load_settled"] = slow
+    try:
+        _stop(root, 48000)
+    finally:
+        globals()["load_settled"] = real
+    state = load_state(root)
+    assert state["other"] == {"last_ckpt": 5} and state["s1"]["tokens"] == 48000
+
+
+def test_save_state_gives_up_quickly_when_locked_and_keeps_others():
+    if fcntl is None:
+        return
+    root = _project()
+    save_state(root, {"other": {"last_ckpt": 5}})
+    fd = os.open(root / DIR, os.O_RDONLY)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        start = time.monotonic()
+        save_state(root, {"s1": {"last_ckpt": 7}})
+        assert time.monotonic() - start < LOCK_WAIT + 0.5
+    finally:
+        os.close(fd)
+    assert load_state(root) == {"other": {"last_ckpt": 5}}
+    assert "잠금" in (root / DIR / "hook-errors.log").read_text()
+    save_state(root, {"s1": {"last_ckpt": 7}})
+    assert set(load_state(root)) == {"other", "s1"}
+
+
+def test_parallel_stops_lose_nothing():
+    root = _project()
+    procs = []
+    for i in range(8):
+        t = root / f"p{i}.jsonl"
+        _append(t, dict(_user(f"요청{i}"), uuid="u"), dict(_assistant("답", usage=USAGE), uuid="a"))
+        p = subprocess.Popen([sys.executable, __file__], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True)
+        procs.append((p, json.dumps({"hook_event_name": "Stop", "cwd": str(root), "session_id": f"p{i}", "transcript_path": str(t)})))
+    for p, data in procs:
+        p.stdin.write(data)
+        p.stdin.close()
+    for p, _ in procs:
+        p.wait()
+    assert set(load_state(root)) == {f"p{i}" for i in range(8)}
+
+
+# ---- 0.5.4: 홈 채팅 이름, 끝난 압축, 안내 문구
+
+def test_bot_new_home_chat_is_recognised_by_session_title_without_orca_cli():
+    def run(root):
+        _write_log(root, "2026-11-09", CKPT)
+        marker = root / DIR / NEW_CHAT
+        old, globals()["_orca_home_now"] = _orca_home_now, lambda root: called.append(1) or True
+        called = []
+        try:
+            for title, resumes in (("배포 스레드", False), (ORCA_HOME, True)):
+                marker.write_text("home1")
+                out = _capture(on_session_start, {"cwd": str(root), "source": "startup", "session_id": title,
+                                                  "session_title": title})
+                assert bool(out) == resumes and marker.exists() != resumes
+            assert not called
+            marker.write_text("home1")
+            assert _capture(on_session_start, {"cwd": str(root), "source": "startup", "session_id": "z"}) and called
+        finally:
+            globals()["_orca_home_now"] = old
+    _bot(run)
+
+
+def test_compaction_that_never_finished_is_not_logged():
+    root = _project()
+    _stop(root, 210000)
+    data = {"cwd": str(root), "session_id": "s1", "trigger": "manual", "transcript_path": str(root / "t-s1.jsonl")}
+    _raw(on_precompact, data)
+    assert " compact" not in _log_text(root)
+    _stop(root, 215000)  # 압축되지 않은 채 이어지다가 나중에 정말 압축된다
+    _raw(on_precompact, dict(data, trigger="auto"))
+    assert _raw(on_postcompact, dict(data, trigger="auto")) == ""
+    _raw(on_postcompact, dict(data, trigger="auto"))
+    headers = [l for l in _log_text(root).splitlines() if " compact" in l]
+    assert len(headers) == 1 and "trigger=auto tokens=215000" in headers[0], headers
+
+
+def test_subagent_compaction_is_not_logged_as_this_chats():
+    root = _project()
+    _stop(root, 47000)
+    _compact(root, "s1", "auto", str(root / "t-s1.jsonl"), agent_id="sub1")
+    assert " compact" not in _log_text(root)
+
+
+def test_recommendation_is_one_short_line():
+    root = _project()
+    assert "'체크포인트 저장 · 새 대화 시작 추천 (/clear)'" in checkpoint_reason(root, True)
+    bot = checkpoint_reason(root, True, bot=True)
+    assert "'체크포인트 저장 · 새 대화 시작 추천'" in bot and "/clear" not in bot
+    assert "직접 실행하지" in bot and "새로 시작해줘" in bot
+    for r in (checkpoint_reason(root, True), bot):
+        assert "컨텍스트가 커졌습니다" not in r and "붙이세요" not in r
+    assert "추천" not in checkpoint_reason(root, False)
+
+
+def test_hooks_json_covers_every_handler():
+    hooks = json.loads((Path(__file__).resolve().parent.parent / "hooks" / "hooks.json").read_text())["hooks"]
+    assert set(hooks) == set(HANDLERS) and "PostCompact" in hooks
 
 
 def selftest():
