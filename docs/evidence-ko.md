@@ -2,7 +2,7 @@
 
 English: [evidence.md](evidence.md)
 
-이 문서는 설계의 근거를 정리합니다. 외부 주장은 원문에서 인용했고, 2026-11-12에 출처를 직접 열어 확인했습니다. 2026-12-02에 더하거나 고친 항목에는 그 날짜를 적었습니다. 온라인에서 돌지만 출처에서 찾지 못한 주장은 사실처럼 되풀이되지 않도록 마지막에 따로 적었습니다.
+이 문서는 설계의 근거를 정리합니다. 외부 주장은 원문에서 인용했고, 2026-11-12에 출처를 직접 열어 확인했습니다. 그 뒤에 더하거나 고친 항목에는 그 날짜를 적었습니다. 온라인에서 돌지만 출처에서 찾지 못한 주장은 사실처럼 되풀이되지 않도록 마지막에 따로 적었습니다.
 
 ## 1. 컨텍스트가 길어지면 모델이 흐려진다
 
@@ -65,7 +65,51 @@ English: [evidence.md](evidence.md)
 - **토큰 기준값:** Claude Code는 첫 메시지 전에 이미 약 47K 토큰을 씁니다(시스템 프롬프트, 도구, CLAUDE.md). 그래서 16K–48K 한도를 그대로 쓸 수 없습니다.
 - **비용 주장:** 7배는 오픈 웨이트 모델의 GPU 서빙 비용 추정입니다. "2.2배~233배"는 논문에 있지만, 논문의 가상 요금제(부록 B)로 추정한 두 범위를 이은 숫자입니다. 긴 작업은 "ranging from 2.2x to 8.8x for Opus 4.5 and from 2.4x to 5.0x for GPT 5.6 Sol", 긴 입력은 "from 6.5x to 54.6x for Opus 4.5 and from 4.4x to 233.3x for GPT 5.6 Sol"입니다. 실제 정가로는 압축이 GPT의 비용을 올렸습니다. Claude는 프롬프트 캐시 덕분에 긴 컨텍스트를 다시 읽는 비용이 이미 낮고, 다른 연구는 컨텍스트를 덜어내면 "increases cost by 38--116% with a tenth-price cache"라고 측정했습니다([arXiv:2611.22238](https://arxiv.org/abs/2611.22238)).
 
-## 3. Claude Code 공식 안내
+## 3. 압축과 요약은 지시와 기록을 잃는다 (2026-12-22)
+
+0.6.0에 반영한 논문 4편입니다. 모두 arXiv 프리프린트이고 심사를 거쳤는지는 확인하지 못했습니다. 수치는 초록에서 확인했습니다. leneu-session을 시험한 논문은 없습니다. leneu에서 잰 값은 [measurements-ko.md](measurements-ko.md)에 따로 있습니다.
+
+**찾아보지 않으면 틀린다.** Srivastava, [You Don't Need Long Context, You Need the Record](https://arxiv.org/abs/2611.39334) (arXiv:2611.39334, v1 2026-11-29). 엔지니어 4명의 코딩 에이전트 세션에서, 압축 뒤 남은 컨텍스트로 이전 작업에 대한 질문에 답할 수 있는지 쟀습니다.
+
+> Agents with only that context scored 22-35% on questions about earlier work.
+
+> Plain transcript files searched with grep scored 77-94%
+
+> Without the instruction, agents often did not search.
+
+- **반영한 것:** 이어갈 때마다 넣는 글에 "먼저 검색하라"는 안내를 넣었습니다. leneu의 로그는 일반 파일이라 `grep` 으로 찾습니다.
+- **한계:** 저자가 논문에서 시험한 검색 도구(CtrlB Recall)를 만드는 회사 소속입니다.
+
+**하지 말라는 지시가 압축에서 사라진다.** Wang 외, [Lost in Context Compaction](https://arxiv.org/abs/2608.11242) (arXiv:2608.11242, v2 2026-10-11). "do not delete any emails until I confirm" 같은 부수 지시가 압축 뒤에도 남는지 쟀습니다.
+
+> an agent deleted emails without approval in 30/100 sessions after compaction, compared with none before compaction.
+
+> The evaluated compactors retain only 17% of injected SCs on average.
+
+지시를 요약과 따로 보관해 다시 붙이는 방법으로 "over 90% retention"을 얻었습니다.
+
+- **반영한 것:** 오너가 최근에 한 말을 원문 그대로, 체크포인트와 따로 넣습니다.
+- **한계:** 논문은 모델로 지시를 골라냅니다. leneu는 모델을 부르지 않고 최근 말을 2,000자까지 넣는 더 단순한 방식이라, 오래된 지시는 빠질 수 있습니다. 논문의 90%는 leneu에 해당하지 않습니다.
+
+**요약에는 확인된 사실과 요약한 쪽의 생각이 섞인다.** Min·Chen, [Prune the Summary, Not the History](https://arxiv.org/abs/2610.20927) (arXiv:2610.20927, v1 2026-10-14). 널리 쓰이는 압축기 하나에서 실패한 실행의 원인을 따졌습니다.
+
+> 83% of failed runs trace back to an action that carries out a specific summary entry, most of which no environment output supports.
+
+- **반영한 것:** 다음 액션에 시킨 일(`[오너 요청]`)과 Claude의 생각(`[내 제안]`)을 표시하고, 답을 모르는 것은 `미확인:` 으로 적습니다.
+- **한계:** 논문은 근거 없는 항목을 별도 모델로 가려 지웁니다. leneu는 지우지 않고, 쓰는 모델이 직접 표시합니다. 표시가 틀릴 수 있습니다.
+
+**압축은 하던 방향을 바꿀 수 있다.** Woolford·Suzuki, [Wait... what was I doing?](https://arxiv.org/abs/2611.38421) (arXiv:2611.38421, v2 2026-12-09). 압축 직전의 세션 하나를 복제해, 압축 방법마다 35번씩 하던 방향을 이어가는지 봤습니다.
+
+> with compaction switched off the agent continued it in all 15 runs
+
+저자들은 이전 결정이 "its explicit statement"와 "its implicit consequences"로 전해진다고 봅니다.
+
+- **반영한 것:** 정해진 일과 제안을 글로 분명히 구분해 적습니다.
+- **한계:** 실제 세션 하나와 로컬 모델 하나의 결과이고, 비교한 방법 중 하나는 저자들이 만든 것입니다. 표시를 붙이는 방식 자체를 시험한 논문은 아닙니다.
+
+세 가지 모두 작은 비교에서 0.5.4보다 나아서 넣었습니다. 효과가 없어 뺀 항목은 없습니다. 표시 문구는 처음 두 가지가 자주 틀려 세 번째 것을 씁니다.
+
+## 4. Claude Code 공식 안내
 
 **[Claude Code 문서: context window](https://code.claude.com/docs/en/context-window)**
 
@@ -83,7 +127,7 @@ English: [evidence.md](evidence.md)
 
 2026-12-02에 `/compact`로 시험해 보니, 여기에 체크포인트 항목을 출력하면 요약이 그 항목을 따랐습니다. 하지만 leneu-session은 이렇게 하지 않습니다. Claude Code 기본 요약보다 나은지 잰 적이 없어서, 훅은 아무것도 출력하지 않고 압축 시점의 크기와 방치 시간만 기록합니다.
 
-## 4. 실제 세션에서 잰 값
+## 5. 실제 세션에서 잰 값
 
 압축과 체크포인트 수치는 한 사용자의 30일치 Claude Code 기록에서, 마지막 두 줄은 디스크에 있는 기록 83개 전체에서 나왔습니다. 토큰 수와 항목 종류만 봤고 내용은 읽지 않았습니다. 플러그인을 만든 사람과 같은 사용자의 기록이라, 표본 하나입니다.
 

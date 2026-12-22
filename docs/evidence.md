@@ -2,7 +2,7 @@
 
 한국어: [evidence-ko.md](evidence-ko.md)
 
-This page lists what the design rests on. Each external claim is quoted from the source and was checked on 2026-11-12; items added or corrected on 2026-12-02 are marked with that date. Claims that circulate online but could not be found in a source are listed separately, so they don't get repeated as fact.
+This page lists what the design rests on. Each external claim is quoted from the source and was checked on 2026-11-12; items added or corrected later are marked with their date. Claims that circulate online but could not be found in a source are listed separately, so they don't get repeated as fact.
 
 ## 1. Long context degrades the model
 
@@ -63,7 +63,51 @@ It names "turning unresolved issues into apparent conclusions" as a typical dist
 - **Its token thresholds.** Claude Code uses about 47K tokens before the first message (system prompt, tools, CLAUDE.md), so a 16K–48K limit can't be applied as written.
 - **Its cost claims.** The 7x is a GPU serving estimate for open-weight models. The "2.2x to 233x" figure is in the paper, but it joins two ranges estimated under the paper's hypothetical context-dependent pricing (Appendix B): "ranging from 2.2x to 8.8x for Opus 4.5 and from 2.4x to 5.0x for GPT 5.6 Sol" for long tasks, and "from 6.5x to 54.6x for Opus 4.5 and from 4.4x to 233.3x for GPT 5.6 Sol" for long inputs. At real list prices compaction raised GPT's cost. On Claude, prompt caching already makes rereading a long context cheap; a separate study found that removing context "increases cost by 38--116% with a tenth-price cache" ([arXiv:2611.22238](https://arxiv.org/abs/2611.22238)).
 
-## 3. Claude Code's own guidance
+## 3. Compaction and summaries lose instructions and records (2026-12-22)
+
+Four papers behind 0.6.0. All are arXiv preprints, and we couldn't confirm whether any is peer reviewed. The numbers were checked in the abstracts. None of them tested leneu-session; its own measurements are in [measurements.md](measurements.md).
+
+**Agents get the past wrong unless they look.** Srivastava, [You Don't Need Long Context, You Need the Record](https://arxiv.org/abs/2611.39334) (arXiv:2611.39334, v1 2026-11-29). It measured whether the context left after compaction can answer questions about earlier work, in four engineers' coding-agent sessions.
+
+> Agents with only that context scored 22-35% on questions about earlier work.
+
+> Plain transcript files searched with grep scored 77-94%
+
+> Without the instruction, agents often did not search.
+
+- **What leneu-session takes from this:** every restored text now says to search first. leneu's logs are plain files, so `grep` finds them.
+- **Limits:** the author works for the company that makes the search tool tested in the paper (CtrlB Recall).
+
+**"Don't do this" gets lost in compaction.** Wang et al., [Lost in Context Compaction](https://arxiv.org/abs/2608.11242) (arXiv:2608.11242, v2 2026-10-11). It measured whether side constraints such as "do not delete any emails until I confirm" survive compaction.
+
+> an agent deleted emails without approval in 30/100 sessions after compaction, compared with none before compaction.
+
+> The evaluated compactors retain only 17% of injected SCs on average.
+
+Keeping constraints apart from the summary and appending them again gave "over 90% retention".
+
+- **What leneu-session takes from this:** the owner's recent words are injected verbatim, apart from the checkpoint.
+- **Limits:** the paper uses a model to extract constraints. leneu calls no model and simply takes recent words up to 2,000 characters, so an old instruction can be missing. The paper's 90% doesn't apply to leneu.
+
+**Summaries mix established facts with the summarizer's own ideas.** Min and Chen, [Prune the Summary, Not the History](https://arxiv.org/abs/2610.20927) (arXiv:2610.20927, v1 2026-10-14). It traced the causes of failed runs with one widely used compressor.
+
+> 83% of failed runs trace back to an action that carries out a specific summary entry, most of which no environment output supports.
+
+- **What leneu-session takes from this:** next actions are marked as the owner's request (`[오너 요청]`) or Claude's own idea (`[내 제안]`), and open questions as `미확인:`.
+- **Limits:** the paper removes unsupported entries with a separate model. leneu removes nothing and lets the writing model add the labels, which can be wrong.
+
+**Compaction can change the direction of the work.** Woolford and Suzuki, [Wait... what was I doing?](https://arxiv.org/abs/2611.38421) (arXiv:2611.38421, v2 2026-12-09). It forked one session just before compaction and checked, 35 times per method, whether the agent kept its direction.
+
+> with compaction switched off the agent continued it in all 15 runs
+
+The authors suggest an earlier decision is carried by "its explicit statement" and "its implicit consequences".
+
+- **What leneu-session takes from this:** decided work and proposals are told apart in writing.
+- **Limits:** this is one real session with one local model, and one of the compared methods is the authors' own. The paper doesn't test labels as such.
+
+All three changes did better than 0.5.4 in a small comparison, so all three are in. Nothing was dropped for lack of effect. The first two wordings of the labels were often applied wrongly, so the third is used.
+
+## 4. Claude Code's own guidance
 
 **[Claude Code docs: context window](https://code.claude.com/docs/en/context-window)**
 
@@ -81,7 +125,7 @@ It names "turning unresolved issues into apparent conclusions" as a typical dist
 
 On 2026-12-02 a `/compact` test confirmed that printing the checkpoint sections there makes the summary follow them. leneu-session doesn't do this: whether it beats Claude Code's own summary hasn't been measured, so the hook prints nothing and only logs the compaction's size and idle time.
 
-## 4. Measured on real sessions
+## 5. Measured on real sessions
 
 The compaction and checkpoint numbers come from one user's Claude Code transcripts over 30 days, and the last two rows from all 83 transcripts on disk. Only token counts and entry types were read, not content. The scripts and the user are the same as in the plugin's development, so this is a sample of one.
 
