@@ -12,7 +12,7 @@ English: [orca-bot.md](orca-bot.md)
 
 ## 켜기
 
-봇 채팅에서 `/leneu-init` 을 실행하거나, 터미널에서 봇 폴더로 가서 직접 켭니다.
+봇 채팅에서 `/leneu-session:leneu-init` 을 실행하거나, 터미널에서 봇 폴더로 가서 직접 켭니다.
 
 ```bash
 cd ~/.orca/bots/<봇> && python3 <플러그인 경로>/scripts/session_hook.py --init

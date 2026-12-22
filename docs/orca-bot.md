@@ -12,7 +12,7 @@ Side chats (0.8.0), 2026-12-22: the rule for telling chats apart comes from the 
 
 ## Turning it on
 
-Run `/leneu-init` in the bot's chat, or turn it on from a terminal in the bot folder:
+Run `/leneu-session:leneu-init` in the bot's chat, or turn it on from a terminal in the bot folder:
 
 ```bash
 cd ~/.orca/bots/<bot> && python3 <plugin path>/scripts/session_hook.py --init

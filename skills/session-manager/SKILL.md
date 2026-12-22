@@ -1,6 +1,6 @@
 ---
 name: session-manager
-description: leneu-session의 복귀, 작업 로그 검색, 수동 기록. Use when the user starts a new session on continuing work or says 이어서 할게, 지난번 거 계속, 어디까지 했지, 작업로그, 개발일지, devlog, 회고, 결정 기록, "지난번에 이거 어떻게 했지", "왜 이렇게 했더라", "이건 남겨줘", or asks what was done in a previous session. Also use for 인계, 핸드오프, handoff, 세션 정리 (→ /leneu-handoff) and 프로젝트 브리프, 온보딩 문서, 다른 에이전트한테 설명, project brief (→ /leneu-brief).
+description: leneu-session의 복귀, 작업 로그 검색, 수동 기록. Use when the user starts a new session on continuing work or says 이어서 할게, 지난번 거 계속, 어디까지 했지, 작업로그, 개발일지, devlog, 회고, 결정 기록, "지난번에 이거 어떻게 했지", "왜 이렇게 했더라", "이건 남겨줘", or asks what was done in a previous session. Also use for 인계, 핸드오프, handoff, 세션 정리 (→ /leneu-session:leneu-handoff) and 프로젝트 브리프, 온보딩 문서, 다른 에이전트한테 설명, project brief (→ /leneu-session:leneu-brief).
 ---
 
 # Session Manager
@@ -12,10 +12,10 @@ description: leneu-session의 복귀, 작업 로그 검색, 수동 기록. Use w
 ```
 .leneu-session/
 ├── logs/YYYY-MM-DD.md   # 턴 기록, 체크포인트, 압축 시점. 삽입만 한다
-├── handoffs/handoff-*.md # /leneu-handoff 문서. keep_handoffs가 0이면 모두 보관
-├── project-brief.md      # /leneu-brief 문서
+├── handoffs/handoff-*.md # /leneu-session:leneu-handoff 문서. keep_handoffs가 0이면 모두 보관
+├── project-brief.md      # /leneu-session:leneu-brief 문서
 ├── config.json           # 선택. context_window, clear_recommend_pct, checkpoint_every_pct, keep_log_days, keep_handoffs
-├── secure.json           # /leneu-secure 상태. enabled가 true면 보안 모드
+├── secure.json           # /leneu-session:leneu-secure 상태. enabled가 true면 보안 모드
 └── disabled              # 있으면 훅이 꺼진다
 ```
 
@@ -33,7 +33,7 @@ description: leneu-session의 복귀, 작업 로그 검색, 수동 기록. Use w
    ls .leneu-session/logs 2>/dev/null | tail -2
    grep -n ' checkpoint ' "$(ls -d .leneu-session/logs/*.md 2>/dev/null | tail -1)" | tail -1
    ```
-   아무것도 없으면 그렇게 말하고 `/leneu-init` 을 안내한다.
+   아무것도 없으면 그렇게 말하고 `/leneu-session:leneu-init` 을 안내한다.
 2. 가장 새 체크포인트나 handoff와 그 이후의 턴 기록을 읽는다.
 3. **지금도 맞는지 검증한다.** git 저장소면 `git status` 와 `git log --oneline` 으로 그 뒤에 무슨 일이 있었는지 본다. 아니면 해당 파일을 직접 읽는다.
 4. 3~5줄로 브리핑하고 다음 액션을 제안한다. 문서를 다시 읽어주지 않는다.
@@ -62,4 +62,4 @@ grep -rn -i -B2 -A8 "검색어" .leneu-session/logs .leneu-session/handoffs 2>/d
 
 ## 끄고 켜기
 
-`/leneu-stop` 은 기록을 남긴 채 훅만 끄고, `/leneu-init` 은 다시 켠다. `/clear` 는 대화를 버리는 동작이라 사람이 직접 친다. 대신 실행하겠다고 제안하지 않는다.
+`/leneu-session:leneu-stop` 은 기록을 남긴 채 훅만 끄고, `/leneu-session:leneu-init` 은 다시 켠다. `/clear` 는 대화를 버리는 동작이라 사람이 직접 친다. 대신 실행하겠다고 제안하지 않는다.

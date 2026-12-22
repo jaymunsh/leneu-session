@@ -15,12 +15,12 @@ English: [README.md](README.md)
 | `/clear` 뒤에 넣는 양(토큰 추정) | 중앙 약 6,200, 최대 약 8,200. **0.5.4보다 늘었음**(약 5,600 / 7,100) |
 | 체크포인트 1회가 컨텍스트에 더하는 양 | 중앙 2,652토큰, 최대 5,673토큰 (0.6.0 이전 체크포인트 127번) |
 | 0.5.4 → 0.6.0, `/clear` 뒤 (Haiku, 조건마다 5~6번) | 금지 지시를 어김 11/11 → **0/10**, 예전 명령·결정을 맞게 답함 13/22 → **20/20**, 승인 안 된 문서 수정 5/5 → **0/5** |
-| 자체 시험 | 196/196 통과 |
+| 자체 시험 | 204/204 통과 |
 
 2026-12-22, M1 Max, macOS 27.2.1, Claude Code 2.1.354에서 쟀습니다. 비교 시험은 횟수가 적고, 만든 사람이 짠 상황입니다. 방법과 한계는 [docs/measurements-ko.md](docs/measurements-ko.md)에 있습니다.
 
 ```
-/leneu-init                        프로젝트마다 한 번
+/leneu-session:leneu-init          프로젝트마다 한 번
   ... 평소대로 작업 ...              턴과 체크포인트가 자동으로 기록됨
 "새 대화 시작 추천 (/clear)"         플러그인은 권하기만 하고, 시점은 직접 정함
 /clear
@@ -69,13 +69,13 @@ git clone https://github.com/jaymunsh/leneu-session.git
 claude --plugin-dir ./leneu-session
 ```
 
-**명령은 전체 이름으로 치거나 메뉴에서 고르세요.** `/leneu` 까지 치고 메뉴에서 고르거나, `/leneu-session:leneu-stop` 처럼 전체를 칩니다. `/leneu-stop` 같은 짧은 이름은 시험에서 불안정했고, 한 번은 `Unknown command` 가 나왔습니다. Enter 전에 실행될 명령을 확인하세요. 이 문서는 읽기 쉽도록 짧은 이름으로 적었습니다.
+**명령은 전체 이름으로 치거나 메뉴에서 고르세요.** `/leneu` 까지 치고 메뉴에서 고르거나, `/leneu-session:leneu-stop` 처럼 전체를 칩니다. 앞의 `leneu-session:` 을 뺀 짧은 이름은 시험에서 불안정했고, 한 번은 `Unknown command` 가 나왔습니다. Enter 전에 실행될 명령을 확인하세요.
 
 ## 흐름 자세히 보기
 
 ```
 ── 세션 1 ─────────────────────────────────────────────
-  > /leneu-init                 이 프로젝트에서 켠다
+  > /leneu-session:leneu-init   이 프로젝트에서 켠다
 
   (작업)                        턴마다 오늘 로그에 추가됨
 
@@ -119,13 +119,15 @@ claude --plugin-dir ./leneu-session
 
 | 시작 방식 | Claude가 받는 것 |
 |---|---|
-| `/clear` | 최신 체크포인트나 handoff, 그리고 그 뒤의 턴 |
+| `/clear` | 이 터미널의 최신 체크포인트나 handoff, 그리고 그 뒤의 턴. 아직 체크포인트가 없으면 자기 턴만 |
 | 새 세션 | 위와 같고 작성 시각이 함께 전달됨. 24시간이 지났으면 이어갈지 먼저 물어봄. 같은 폴더의 다른 터미널이 최근 24시간 안에 남긴 체크포인트가 있으면 한 줄씩 알려 주고 어느 것을 이을지 물어봄 |
 | 압축 직후 | 이 대화의 최신 체크포인트와 그 뒤의 턴. 압축 요약에서 빠졌을 수 있는 결정과 막다른 길을 되살림. 브리핑 없이 하던 일을 계속함. 이 대화가 남긴 기록이 없으면 아무것도 넣지 않음. fork한 대화는 원래 대화의 기록을(원래 대화를 모르면 폴더의 최신 기록을) 받고, 다른 채팅 기록일 수 있다고 함께 알림 |
 | 재개, fork | 없음. 대화가 이미 있기 때문 |
 | `claude -p` | 없음. 턴은 기록되지만 체크포인트는 요청하지 않음 |
 
-**같은 폴더를 터미널 여러 개로 쓸 때.** 기록마다 세션 표시가 붙고, `/clear` 할 때마다 어느 세션을 잇는지 기억합니다. 그래서 다른 터미널이 더 최근에 기록을 남겼거나, 방금 지운 세션이 체크포인트를 남긴 적이 없어도, 각 터미널은 `/clear` 뒤에 자기 체크포인트나 handoff와 자기 턴을 이어받습니다. worktree는 폴더가 따로라 섞이지 않습니다. Orca 채팅도 `/clear` 뒤에 자기 기록을 이어받습니다.
+**같은 폴더를 터미널 여러 개로 쓸 때.** 기록마다 세션 표시가 붙고, `/clear` 할 때마다 어느 세션을 잇는지 기억합니다. 그래서 다른 터미널이 더 최근에 기록을 남겼거나, 방금 지운 세션이 체크포인트를 남긴 적이 없어도, 각 터미널은 `/clear` 뒤에 자기 체크포인트나 handoff와 자기 턴을 이어받습니다. 남긴 기록이 전혀 없을 때만 폴더의 최신 기록을 다른 터미널 것이라고 밝혀 넣고, Claude가 이어가기 전에 묻습니다. worktree는 폴더가 따로라 섞이지 않습니다. Orca 채팅도 `/clear` 뒤에 자기 기록을 이어받습니다.
+
+**다른 폴더로 옮겨 가도 기록은 이어집니다.** Claude가 `cd` 로 다른 폴더에 가도 처음 시작한 프로젝트에 기록합니다. 대화 도중 worktree로 들어가면(`EnterWorktree`) 그때부터는 그 worktree를 프로젝트로 봅니다. 새로 만든 worktree는 다음 `/clear` 나 새 세션에서 켜지므로, 그 전까지는 기록하지 않습니다.
 
 **내가 한 말도 함께 넣습니다.** 같은 줄기의 로그에서 최근에 한 말을 원문 그대로, 합계 2,000자까지 시간순으로 넣습니다. "이 파일은 고치지 마" 같은 지시가 체크포인트에서 빠져도 남게 하려는 것입니다. 이후 턴이나 체크포인트에 이미 있는 말, "ㅇㅇ" 같은 짧은 답, Orca가 끼워 넣은 글, 다른 에이전트의 메일은 뺍니다. 압축 직후에는 이 대화에서 한 말만 넣습니다. 체크포인트와 이후 턴이 먼저이고, 남는 자리만 씁니다.
 
@@ -150,13 +152,13 @@ Orca 봇 폴더(`~/.orca/bots/<봇>`)에서 켜면 봇 모드로 동작합니다
 
 | 명령 | 하는 일 |
 |---|---|
-| `/leneu-init` | 이 프로젝트에서 켭니다. 꺼 둔 프로젝트는 기록을 유지한 채 다시 켭니다. |
-| `/leneu-stop` | 끕니다. 기록은 남습니다. |
-| `/leneu-handoff [초점]` | 지금 인계 문서를 쓰고 붙여 넣을 프롬프트를 줍니다. |
-| `/leneu-brief [--test]` | 프로젝트 전체를 외부 독자에게 설명하는 문서를 씁니다. |
-| `/leneu-secure [on\|off\|add\|remove\|list]` | 기록에서 개인정보, 내부 주소, 지정한 단어를 가립니다. |
+| `/leneu-session:leneu-init` | 이 프로젝트에서 켭니다. 꺼 둔 프로젝트는 기록을 유지한 채 다시 켭니다. |
+| `/leneu-session:leneu-stop` | 끕니다. 기록은 남습니다. |
+| `/leneu-session:leneu-handoff [초점]` | 지금 인계 문서를 쓰고 붙여 넣을 프롬프트를 줍니다. |
+| `/leneu-session:leneu-brief [--test]` | 프로젝트 전체를 외부 독자에게 설명하는 문서를 씁니다. |
+| `/leneu-session:leneu-secure [on\|off\|add\|remove\|list]` | 기록에서 개인정보, 내부 주소, 지정한 단어를 가립니다. |
 
-### `/leneu-handoff`: 수동 인계
+### `/leneu-session:leneu-handoff`: 수동 인계
 
 체크포인트가 자동이므로, 지금 바로 기록을 남기고 싶거나 다른 에이전트나 다른 컴퓨터처럼 훅이 없는 곳에서 이어갈 때만 쓰면 됩니다. 마지막 출력은 절대경로가 들어간 한 줄입니다.
 
@@ -164,11 +166,11 @@ Orca 봇 폴더(`~/.orca/bots/<봇>`)에서 켜면 봇 모드로 동작합니다
 /Users/me/projects/foo/.leneu-session/handoffs/handoff-20261109-1430-6f74a221.md 읽고 검증한 뒤 이어서 진행해줘.
 ```
 
-인자로 범위를 좁힐 수 있습니다: `/leneu-handoff 인증 리팩터링만`. 새 handoff를 쓰면 체크포인트 간격도 초기화되어 바로 뒤에 체크포인트가 겹치지 않습니다. 켠 적 없는 프로젝트에서 실행하면 폴더는 만들지만 자동 기록은 꺼 둡니다.
+인자로 범위를 좁힐 수 있습니다: `/leneu-session:leneu-handoff 인증 리팩터링만`. 새 handoff를 쓰면 체크포인트 간격도 초기화되어 바로 뒤에 체크포인트가 겹치지 않습니다. 켠 적 없는 프로젝트에서 실행하면 폴더는 만들지만 자동 기록은 꺼 둡니다.
 
-### `/leneu-brief`: 프로젝트를 다른 쪽에 설명하기
+### `/leneu-session:leneu-brief`: 프로젝트를 다른 쪽에 설명하기
 
-`/leneu-handoff` 는 *진행 중인 작업*을 넘기고, `/leneu-brief` 는 저장소를 열어본 적 없는 독자에게 *프로젝트 자체*를 설명합니다. 결과는 `.leneu-session/project-brief.md` 입니다.
+`/leneu-session:leneu-handoff` 는 *진행 중인 작업*을 넘기고, `/leneu-session:leneu-brief` 는 저장소를 열어본 적 없는 독자에게 *프로젝트 자체*를 설명합니다. 결과는 `.leneu-session/project-brief.md` 입니다.
 
 - **혼자 완결됩니다.** 받는 쪽에 저장소가 없을 수 있어 "README 참고" 같은 포인터에 기대지 않습니다.
 - **근거를 표시합니다.** 내용마다 `[실행]`(돌려 봄), `[코드]`(코드를 읽음), `[기록]`(로그나 대화에서 가져옴)을 붙여 추측이 사실처럼 전달되지 않게 합니다.
@@ -176,7 +178,7 @@ Orca 봇 폴더(`~/.orca/bots/<봇>`)에서 켜면 봇 모드로 동작합니다
 - **제자리에서 갱신합니다.** 다시 실행하면 기록된 커밋 이후 바뀐 곳만 읽습니다. 설계 결정과 함정은 저장소로 복구할 수 없으므로 항상 이어받습니다.
 - **`--test` 로 빈틈을 찾습니다.** 서브에이전트가 문서만 읽고 돌리는 법과 시작 지점을 답해 보고, 답하지 못한 부분을 채웁니다. 토큰이 더 들어 기본으로는 꺼져 있습니다.
 
-### `/leneu-secure`: 민감한 자료를 다룰 때
+### `/leneu-session:leneu-secure`: 민감한 자료를 다룰 때
 
 사내 문서처럼 기밀이거나 공유할 자료를 다루는 동안 켜 두세요. 기록은 계속 남기되, 로그·체크포인트·handoff에 쓰기 전에 값을 가립니다.
 
@@ -190,11 +192,11 @@ Orca 봇 폴더(`~/.orca/bots/<봇>`)에서 켜면 봇 모드로 동작합니다
 | 직접 추가한 단어: 회사, 고객사, 프로젝트, 사람 이름 | `[지정어-1]`, `[지정어-2]`, … |
 
 ```
-/leneu-secure                       켜기
-/leneu-secure add ACME, 블루프로젝트   단어 추가(쉼표로 구분)
-/leneu-secure remove ACME
-/leneu-secure list
-/leneu-secure off                   끄기. 단어 목록은 남겨 둠
+/leneu-session:leneu-secure                       켜기
+/leneu-session:leneu-secure add ACME, 블루프로젝트   단어 추가(쉼표로 구분)
+/leneu-session:leneu-secure remove ACME
+/leneu-session:leneu-secure list
+/leneu-session:leneu-secure off                   끄기. 단어 목록은 남겨 둠
 ```
 
 - **체크포인트는 옮겨 쓰지 않고 가리킵니다.** 기밀 문서는 인용하지 말고 파일 경로와 절 위치로 가리키며, 사람과 회사는 역할로 적도록 Claude에게 지시합니다.
@@ -209,17 +211,17 @@ Orca 봇 폴더(`~/.orca/bots/<봇>`)에서 켜면 봇 모드로 동작합니다
 
 | 키 | 기본값 | 뜻 |
 |---|---|---|
-| `context_window` | `1000000` | 컨텍스트 창 크기(토큰). **자동으로 감지할 수 없습니다.** |
+| `context_window` | `1000000` | 컨텍스트 창 크기(토큰). 적지 않으면 Claude Code가 알려 주는 크기를 쓰고(2.1.345 이상), 그보다 예전 버전에서는 `1000000` 으로 봅니다. |
 | `clear_recommend_pct` | `30` | 창의 이 비율을 넘긴 첫 턴이 끝날 때 `/clear` 를 권하고, 이후 체크포인트마다 다시 권합니다. |
-| `checkpoint_every_pct` | `5` | 컨텍스트가 창의 이 비율만큼 늘 때마다 체크포인트를 요청합니다. |
+| `checkpoint_every_pct` | `5` | 컨텍스트가 창의 이 비율만큼 늘 때마다 체크포인트를 요청합니다. 1M보다 작은 창에서는 적어도 2만 토큰 간격을 둡니다. |
 | `keep_log_days` | `0` | 세션을 시작할 때 이 일수보다 오래된 일자별 로그를 지웁니다. `0` 이면 지우지 않습니다. |
-| `keep_handoffs` | `0` | `/leneu-handoff` 를 실행할 때 최근 이 개수만 남기고 오래된 handoff를 지웁니다. `0` 이면 지우지 않습니다. |
+| `keep_handoffs` | `0` | `/leneu-session:leneu-handoff` 를 실행할 때 최근 이 개수만 남기고 오래된 handoff를 지웁니다. `0` 이면 지우지 않습니다. |
 
 기본값에서는 약 50K 토큰마다 체크포인트를 요청하고, 권고는 300K를 넘긴 첫 턴이 끝날 때 뜹니다. 훅은 턴 사이에만 실행되므로, 한 턴이 길면 기준을 크게 넘긴 뒤에 뜰 수 있습니다.
 
 1M 창 모델의 auto-compact는 약 37~40%(367K~400K)에서 일어나므로 30% 권고가 먼저 뜹니다. 압축 시점은 Claude Code의 자동 압축 창(`~/.claude/settings.json` 의 `modelSettings.<모델>.autoCompactWindow` 또는 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`)에서 33K 여유분을 뺀 값입니다. `400000` 이면 약 367K에서 압축합니다. `/context` 로 확인할 수 있습니다. 300K보다 크게 두어야 권고가 먼저 뜹니다. 자리를 비운 사이의 압축(200K 이상에서 약 1시간 방치)은 권고로 막을 수 없고, 5%마다 쓰는 체크포인트와 압축 직후 복원이 이를 메꿉니다.
 
-**200K 창을 쓴다면 바꾸세요.** 그대로 두면 권고가 뜨기 전에 auto-compact가 먼저 일어날 수 있습니다.
+**200K 창에서는** 기본값으로 60K를 넘으면 `/clear` 를 권하고 약 20K마다 체크포인트를 씁니다. 너무 이르면 비율을 올리세요. Claude Code가 2.1.345보다 예전이면 창 크기도 적어야 합니다. 적지 않으면 권고가 뜨기 전에 auto-compact가 먼저 일어날 수 있습니다.
 
 ```json
 {"context_window": 200000, "clear_recommend_pct": 45}
@@ -237,13 +239,13 @@ Orca 봇 폴더(`~/.orca/bots/<봇>`)에서 켜면 봇 모드로 동작합니다
 <프로젝트>/.leneu-session/
 ├── .gitignore              # 내용은 *. 폴더 전체가 git에서 제외됨
 ├── logs/YYYY-MM-DD.md      # 턴과 체크포인트. 삽입만 함(keep_log_days 참고)
-├── handoffs/handoff-*.md   # /leneu-handoff 문서. 이름에 세션 표시(keep_handoffs 참고)
-├── project-brief.md        # /leneu-brief 문서. 제자리에서 갱신
+├── handoffs/handoff-*.md   # /leneu-session:leneu-handoff 문서. 이름에 세션 표시(keep_handoffs 참고)
+├── project-brief.md        # /leneu-session:leneu-brief 문서. 제자리에서 갱신
 ├── config.json             # 선택
-├── secure.json             # /leneu-secure 상태와 단어 목록
+├── secure.json             # /leneu-session:leneu-secure 상태와 단어 목록
 ├── hook-errors.log         # 훅 오류. 다음 세션 시작 때 알림
 ├── hook-errors.old.log     # 이미 알린 오류
-├── disabled                # /leneu-stop 상태일 때 존재
+├── disabled                # /leneu-session:leneu-stop 상태일 때 존재
 ├── .state.json             # 세션별 읽은 위치와 토큰 기준값
 └── .pending-checkpoint-<세션>.md  # 로그로 옮겨지기 전 잠시 머무는 체크포인트. 세션마다 따로
 ```
@@ -300,11 +302,11 @@ Python 스크립트 하나와 훅 여섯 개입니다.
 
 ## 안전과 개인정보
 
-- **기본은 꺼짐입니다.** `/leneu-init` 을 실행하기 전에는 기록하지 않습니다. 하위 폴더 전체에 적용되는 홈 폴더에서는 실행을 거부합니다.
+- **기본은 꺼짐입니다.** `/leneu-session:leneu-init` 을 실행하기 전에는 기록하지 않습니다. 하위 폴더 전체에 적용되는 홈 폴더에서는 실행을 거부합니다.
 - **로컬에 머뭅니다.** 플러그인 자체는 아무것도 외부로 보내지 않습니다. 다만 복원된 기록은 컨텍스트로 Claude 대화에 들어갑니다.
 - **git에서 제외됩니다.** 폴더 안에 자체 `.gitignore` 가 있습니다. 로그에는 프롬프트와 결과가 인용될 수 있으니, 공유할 의도가 아니라면 그대로 두세요.
 - **자동 승인 범위가 좁습니다.** 폴더 바로 아래의 `.pending-checkpoint-<세션>.md` 와 `handoffs/` 바로 아래의 `handoff-*.md` 만 승인합니다. 경로를 먼저 확인하므로 심볼릭 링크로 다른 곳을 가리킬 수 없습니다. 사용자의 deny, ask 규칙은 그대로 적용됩니다.
-- **비밀값 가림에는 한계가 있습니다.** 기록에서 항상 `sk-…`, `ghp_…`, `github_pat_…`, `AKIA…`, `Bearer …`, `xoxb-`/`xoxp-…` 같은 흔한 형식을 가립니다. 형식 없이 붙여 넣은 비밀번호는 가리지 못합니다. 개인정보와 기밀 자료는 `/leneu-secure` 를 쓰세요.
+- **비밀값 가림에는 한계가 있습니다.** 기록에서 항상 `sk-…`, `ghp_…`, `github_pat_…`, `AKIA…`, `Bearer …`, `xoxb-`/`xoxp-…` 같은 흔한 형식을 가립니다. 형식 없이 붙여 넣은 비밀번호는 가리지 못합니다. 개인정보와 기밀 자료는 `/leneu-session:leneu-secure` 를 쓰세요.
 - **커밋된 `.leneu-session/` 은 플러그인을 켭니다.** 폴더 존재 자체가 스위치라서, 이 폴더를 커밋한 저장소에서는 플러그인이 켜지고 내용이 `CLAUDE.md` 처럼 주입됩니다.
 - **설정을 건드리지 않습니다.** 훅은 플러그인 안에 들어 있고 `settings.json` 은 바꾸지 않습니다.
 
@@ -316,9 +318,9 @@ Python 스크립트 하나와 훅 여섯 개입니다.
 - **오너의 말은 로그에 남은 만큼만 넣습니다.** 요청은 400자에서 잘리므로 긴 지시의 뒷부분은 빠질 수 있습니다. 다른 프로그램이 터미널에 대신 입력한 글은 사람이 친 것과 구별하지 못합니다.
 - **`[오너 요청]` 표시는 모델이 붙이므로 틀릴 수 있습니다.** 시험에서는 체크포인트 15개 중 1개에서 잘못 붙었습니다. 예전 체크포인트에는 표시가 없습니다.
 - **새로 실행한 `claude` 는 어느 터미널을 이을지 모릅니다.** 가장 최근 기록을 넣고 다른 터미널의 최근 작업을 함께 알려서, Claude가 이어가기 전에 묻습니다. `/clear` 뒤에는 각 터미널이 자기 줄기를 따라갑니다.
-- **`context_window` 는 직접 설정합니다.** 훅 입력에 포함되지 않습니다.
+- **2.1.345보다 예전 Claude Code는 창 크기를 알려 주지 않습니다.** 그 버전에서는 `context_window` 를 직접 적으세요.
 - **비대화형 판별은 문서화되지 않은 값에 의존합니다.** `claude -p` 에서 `CLAUDE_CODE_ENTRYPOINT` 는 `sdk-cli` 입니다. 값이 없으면 대화형으로 취급합니다.
-- **다른 에이전트는 아직 지원하지 않습니다.** Claude Code가 우선이고 Codex 등은 추후 고려합니다. `/leneu-handoff` 결과는 일반 파일이라 어느 에이전트나 읽을 수 있습니다.
+- **다른 에이전트는 아직 지원하지 않습니다.** Claude Code가 우선이고 Codex 등은 추후 고려합니다. `/leneu-session:leneu-handoff` 결과는 일반 파일이라 어느 에이전트나 읽을 수 있습니다.
 
 ## jay-session에서 옮겨 오는 경우
 
@@ -326,7 +328,7 @@ leneu-session은 [jay-session](https://github.com/jaymunsh/jay-claude)을 잇습
 
 | | jay-session | leneu-session |
 |---|---|---|
-| 인계 | `/jay-new` 수동 | 체크포인트 자동, 원할 때 `/leneu-handoff` |
+| 인계 | `/jay-new` 수동 | 체크포인트 자동, 원할 때 `/leneu-session:leneu-handoff` |
 | `/clear` 후 | 경로를 주입하고 Claude가 파일을 읽음 | 기록과 이후 턴을 직접 주입 |
 | `/clear` 시점 | 직접 판단 | 설정 가능한 기준에서 권고 |
 | 로그 | 월별 `devlog.md` | 일자별 파일, 항상 복귀에 사용 |
@@ -341,8 +343,8 @@ claude plugin disable jay-session@jay-claude
 ## 끄기
 
 ```
-/leneu-stop                 이 프로젝트의 기록을 멈추고 기존 기록은 유지
-/leneu-init                 다시 켜기
+/leneu-session:leneu-stop   이 프로젝트의 기록을 멈추고 기존 기록은 유지
+/leneu-session:leneu-init   다시 켜기
 ```
 
 꺼 둔 동안의 턴은 다시 켠 뒤에도 기록되지 않습니다. 프로젝트의 기록을 모두 지우려면 `.leneu-session/` 폴더를 삭제하세요. 플러그인을 제거하려면:

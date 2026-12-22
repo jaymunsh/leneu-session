@@ -26,6 +26,7 @@ except ImportError:  # Windows. 잠그지 않아도 다시 읽고 자기 칸만 
 
 DIR = ".leneu-session"
 DEFAULTS = {"context_window": 1000000, "clear_recommend_pct": 30, "checkpoint_every_pct": 5, "keep_log_days": 0, "keep_handoffs": 0}
+MIN_INTERVAL = 20000  # 기본(1M)보다 작은 창에서 체크포인트 사이의 최소 토큰. 200K의 5%는 1만이라 너무 잦다
 LOCK_WAIT = 0.5  # 상태 저장은 몇 ms면 끝난다. 이보다 오래 잠겨 있으면 저장을 포기한다
 MAX_DEFER = 8  # 완료 알림이 끝내 안 오는 작업을 이 횟수의 Stop까지만 기다린다
 PENDING = ".pending-checkpoint.md"  # 세션을 모를 때(예전 버전, 테스트) 쓰는 이름
@@ -111,6 +112,25 @@ def find_root(cwd):
     return None
 
 
+def work_dir(cwd, transcript, init=False):
+    """기록할 프로젝트를 찾기 시작할 폴더. cwd는 대화 도중의 cd를 따라가므로 Claude Code를 시작한 폴더(CLAUDE_PROJECT_DIR)를 먼저 본다.
+    그 폴더가 켜져 있지 않으면 예전처럼 cwd를 쓰되, 켤 때(init)와 봇이 얽힌 때는 쓰지 않는다. 옮겨 간 하위 폴더가 켜지거나,
+    봇의 스레드가 다른 프로젝트에 기록되면 안 된다.
+    대화 도중 worktree로 들어가면(EnterWorktree) 그 worktree가 프로젝트다. 이때는 대화 기록의 폴더 이름도 worktree 경로로 바뀐다.
+    cd로 다른 worktree에 간 때에는 바뀌지 않는다 (2026-12-22, Claude Code 2.1.354 실측)."""
+    project = os.environ.get("CLAUDE_PROJECT_DIR")
+    if not project:
+        return cwd
+    here = Path(cwd or os.getcwd()).resolve()
+    chat = Path(transcript).parent.name if transcript else None
+    # ponytail: 아주 긴 경로는 Claude Code가 폴더 이름을 줄여 맞지 않는다. 그때는 시작한 폴더에 기록한다
+    if any((d / ".git").is_file() and re.sub(r"[^A-Za-z0-9]", "-", str(d)) == chat for d in (here, *here.parents)):
+        return str(here)
+    if init or find_root(project) or in_bot_folder(project) or in_bot_folder(here) or not find_root(here):
+        return project
+    return str(here)
+
+
 def _read_json_dict(path):
     try:
         data = json.loads(path.read_text())
@@ -119,11 +139,13 @@ def _read_json_dict(path):
     return data if isinstance(data, dict) else {}
 
 
-def load_config(root):
+def load_config(root, window=None):
+    """window: 훅이 알려 준 창 크기(Claude Code 2.1.345부터). 직접 적은 값이 먼저고, 둘 다 없으면 기본값이다."""
     raw = _read_json_dict(root / DIR / "config.json")
+    defaults = {**DEFAULTS, "context_window": window} if type(window) is int and window > 0 else DEFAULTS
     return {
         k: raw[k] if isinstance(raw.get(k), (int, float)) and not isinstance(raw.get(k), bool) and raw[k] > 0 else v
-        for k, v in DEFAULTS.items()
+        for k, v in defaults.items()
     }
 
 
@@ -445,7 +467,10 @@ def decide_checkpoint(cfg, sess, tokens):
     over = tokens >= window * cfg["clear_recommend_pct"] / 100
     if over and not sess.get("recommended"):  # 기준을 넘은 첫 턴에 바로 권한다. 간격을 기다리지 않는다
         return "checkpoint+clear"
-    if tokens - sess["last_ckpt"] < window * cfg["checkpoint_every_pct"] / 100:
+    every = window * cfg["checkpoint_every_pct"] / 100
+    if window < DEFAULTS["context_window"]:
+        every = max(every, MIN_INTERVAL)
+    if tokens - sess["last_ckpt"] < every:
         return "none"
     return "checkpoint+clear" if over else "checkpoint"
 
@@ -678,7 +703,7 @@ def on_stop(data):
                 sess["handoff_seen"] = handoff_id
                 sess["last_ckpt"] = tokens
             elif not active and not is_noninteractive(_entrypoint()):
-                action = decide_checkpoint(load_config(root), sess, tokens)
+                action = decide_checkpoint(load_config(root, (data.get("context_window") or {}).get("context_window_size")), sess, tokens)
                 # 서브에이전트가 도는 중이면 결과가 빠진 체크포인트가 되고, /clear하면 결과를 받을 세션이 사라진다
                 if action != "none" and waiting_on(data.get("background_tasks")) and sess.get("deferred", 0) < MAX_DEFER:
                     sess["deferred"] = sess.get("deferred", 0) + 1
@@ -711,6 +736,8 @@ def _record_turns(root, entries, sess, message, now, sid=None):
 
 
 def _move_cursor(entries, sess):
+    if _last_reply(entries):
+        sess["replied"] = _last_reply(entries)  # 답 뒤에 다른 줄이 붙은 채 커서가 지나가도 방치 시간을 잰다
     for e in reversed(entries):  # 끝에는 uuid 없는 메타 항목이 올 수 있다
         if e.get("uuid"):
             sess["cursor"], sess["pos"] = e["uuid"], e["_pos"]
@@ -811,7 +838,7 @@ def turns_after(root, since, session=None):
     """같은 분에 쓰인 턴은 포함한다. 잃는 것보다 한 줄 겹치는 쪽이 낫다."""
     files = _log_files(root)
     if since is None:
-        files = files[-2:]  # 체크포인트가 없으면 최근 것만 본다
+        files = files if OWN_ONLY in (session or ()) else files[-2:]  # 체크포인트가 없으면 최근 것만 본다. 자기 것만 고를 때는 오래돼도 자기 것이다
     else:
         files = [p for p in files if p.stem >= f"{since:%Y-%m-%d}"]
     out = []
@@ -938,8 +965,11 @@ OWNER_HEAD = "오너가 최근에 한 말(원문, 시간순). 금지·정정은 
 def build_context(root, source, now, session=None, unsure=False):
     if source not in ("clear", "startup", "compact", "new-chat"):
         return None
+    borrowed = False
     if source != "compact" and session and OWN_ONLY not in session and not _has_record(root, session):
-        session = None  # 체크포인트를 남긴 적 없는 세션이면 가장 최근 기록과 그 뒤 모든 턴을 쓴다
+        own = [*session, OWN_ONLY]  # 체크포인트를 남긴 적 없는 세션이면 자기 턴만 쓴다
+        session = own if turns_after(root, None, own) else None  # 자기 것이 전혀 없을 때만 가장 최근 기록과 그 뒤의 턴을 쓴다
+        borrowed = session is None
     latest = _latest_source(root, session, own_only=source == "compact" or OWN_ONLY in (session or ()))
     if source == "compact" and not latest:
         return None  # 턴 기록은 압축 요약이 이미 담고 있다
@@ -973,6 +1003,8 @@ def build_context(root, source, now, session=None, unsure=False):
             "저장소 상태로 다음 액션이 아직 유효한지 확인한 뒤 이어가세요. 사용자의 요청이 이 작업과 무관하면 이 기록은 무시하세요. "
             f"전체 기록: {path}"
         )
+    if borrowed:
+        guidance += "\n방금 지운 대화가 남긴 기록이 없어, 같은 폴더의 다른 터미널 기록을 대신 넣었습니다. 이 작업을 이을지 먼저 사용자에게 물어보세요."
     guidance += "\n" + SEARCH_FIRST
     if "[내 제안]" in body:
         guidance += " [내 제안]은 승인된 일이 아니니 오너가 승인하기 전에는 실행하지 마세요."
@@ -1237,7 +1269,7 @@ def on_precompact(data):
     sess = load_state(root).get(sid, {})
     try:
         entries, _ = load_new(data.get("transcript_path"), sess)
-        measured = {"tokens": _tokens(entries, sess), "idle": _idle_minutes(entries, datetime.now(timezone.utc))}
+        measured = {"tokens": _tokens(entries, sess), "idle": _idle_minutes(_last_reply(entries) or sess.get("replied"), datetime.now(timezone.utc))}
     except Exception:  # 계측이 실패해도 압축 기록은 남긴다
         measured = {}
     sess["compacting"] = measured
@@ -1265,17 +1297,20 @@ def on_postcompact(data):
     ), now)
 
 
-def _idle_minutes(entries, now_utc):
-    """마지막 항목 이후 흐른 분. 압축이 자리를 비운 사이에 일어났는지 가린다."""
-    for e in reversed(entries):
-        stamp = e.get("timestamp")
-        if isinstance(stamp, str):
-            try:
-                then = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-            except ValueError:
-                continue
-            return int((now_utc - then).total_seconds() // 60) if then.tzinfo else None
-    return None
+def _last_reply(entries):
+    """마지막 답의 시각. 압축 직전에 붙는 다른 줄(Orca의 queue-operation 등)은 답이 아니다 (2026-12-22 실제 기록: 압축 69건 중 22건이
+    답한 지 54분이 넘었는데 마지막 줄은 1분 전이었다)."""
+    return next((e["timestamp"] for e in reversed(entries)
+                 if e.get("type") == "assistant" and not e.get("isSidechain") and isinstance(e.get("timestamp"), str)), None)
+
+
+def _idle_minutes(stamp, now_utc):
+    """마지막 답 이후 흐른 분. 압축이 자리를 비운 사이에 일어났는지 가린다."""
+    try:
+        then = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except (AttributeError, ValueError):
+        return None
+    return int((now_utc - then).total_seconds() // 60) if then.tzinfo else None
 
 
 @owner_chats_only
@@ -1326,8 +1361,16 @@ def _manual_folder(cwd):
     folder = target / DIR
     if not folder.is_dir():
         _create_folder(target)
-        (folder / "disabled").touch()  # 인계만 요청한 것이다. 자동 기록은 /leneu-init으로 켠다
+        (folder / "disabled").touch()  # 인계만 요청한 것이다. 자동 기록은 /leneu-session:leneu-init으로 켠다
     return folder
+
+
+def cli_dir(init=False):
+    """슬래시 명령이 쓸 폴더. 훅과 같은 곳을 가리켜야 한다. 시작 폴더는 명령 문서가 --project로 넘겨준다."""
+    sid = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    projects = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
+    found = sorted(projects.glob(f"*/{sid}.jsonl"), key=lambda p: p.stat().st_mtime) if sid else []
+    return work_dir(os.getcwd(), found[-1] if found else None, init)
 
 
 def cli_brief_path(cwd):
@@ -1393,7 +1436,7 @@ def cli_stop(cwd):
     (folder / "disabled").touch()
     return (
         f"leneu-session을 껐습니다: {folder}\n기록은 그대로 남아 있습니다. "
-        "다시 켜려면 /leneu-init, 완전히 지우려면 폴더를 직접 삭제하세요."
+        "다시 켜려면 /leneu-session:leneu-init, 완전히 지우려면 폴더를 직접 삭제하세요."
     )
 
 
@@ -1404,7 +1447,7 @@ SECURE_USAGE = ("사용법: /leneu-session:leneu-secure [on | off | add 단어, 
 def cli_secure(cwd, args):
     folder = _project_dir(cwd) / DIR
     if not folder.is_dir() or (folder / "disabled").exists():
-        return "이 프로젝트에서 leneu-session이 켜져 있지 않습니다. 먼저 /leneu-init 으로 켜세요."
+        return "이 프로젝트에서 leneu-session이 켜져 있지 않습니다. 먼저 /leneu-session:leneu-init 으로 켜세요."
     root = folder.parent
     secure = load_secure(root, any_state=True)
     cmd, _, rest = (args or "").strip().partition(" ")
@@ -1447,7 +1490,8 @@ def main():
     root = None
     try:
         data = json.load(sys.stdin)
-        root = find_root(data.get("cwd"))
+        data["cwd"] = work_dir(data.get("cwd"), data.get("transcript_path"))
+        root = find_root(data["cwd"])
         handler = HANDLERS.get(data.get("hook_event_name"))
         if handler:
             handler(data)
@@ -2295,7 +2339,7 @@ def test_cli_init_creates_gitignore_and_reports_when_repeated():
 def test_cli_stop_keeps_logs_and_init_reenables():
     root = _project()
     _write_log(root, "2026-11-09", TURN)
-    assert "/leneu-init" in cli_stop(str(root))
+    assert "/leneu-session:leneu-init" in cli_stop(str(root))
     assert (root / ".leneu-session" / "disabled").exists()
     assert "이후 턴표식" in _log_text(root)
     assert _stop(root, 47000, prompt="꺼짐표식") is None
@@ -2618,8 +2662,7 @@ def test_session_start_deletes_logs_older_than_keep_days():
 # ---- 작은 결함
 
 def _fake_home(fn):
-    home = _project().parent / ("home" + os.urandom(3).hex())
-    home.mkdir()
+    home = Path(tempfile.mkdtemp(prefix="home")).resolve()  # 이름을 직접 지으면 여러 시험이 함께 돌 때 드물게 겹친다
     old = os.environ["HOME"]
     os.environ["HOME"] = str(home)
     try:
@@ -2750,7 +2793,7 @@ def test_cli_secure_toggles_and_manages_terms():
     assert "껐습니다" in cli_secure(str(root), "off") and load_secure(root) is None
     assert load_secure(root, any_state=True)["terms"] == ["ACME", "홍길동"]  # 꺼도 목록은 남는다
     d = Path(tempfile.mkdtemp()).resolve()
-    assert "/leneu-init" in cli_secure(str(d), "")
+    assert "/leneu-session:leneu-init" in cli_secure(str(d), "")
 
 
 def test_session_start_reminds_secure_mode():
@@ -3588,9 +3631,9 @@ def test_orca_chat_clear_gets_its_own_record():
         def start(sid, chat, source="startup"):
             return _given(_in_chat(chat, _capture, on_session_start, {"cwd": str(root), "source": source, "session_id": sid}))
         ctx = start("a2", "o-a")
-        assert "a1표식" in ctx and "b1" not in ctx and "다른 터미널" not in ctx and load_state(root)["a2"]["from"] == "a1"
+        assert "a1표식" in ctx and not re.search("b1(표식|요청)", ctx) and "다른 터미널" not in ctx and load_state(root)["a2"]["from"] == "a1"
         ctx = start("c2", "o-c")  # 체크포인트가 없으면 자기 턴만
-        assert "c1요청" in ctx and "b1" not in ctx and "a1" not in ctx
+        assert "c1요청" in ctx and not re.search("[ab]1(표식|요청)", ctx)  # 임시 폴더 이름에 a1이 들어가기도 한다
         ctx = start("new1", "o-new")  # 새로 연 채팅은 예전처럼 최신 기록과 다른 작업 목록을 받는다
         assert "b1표식" in ctx and "다른 터미널" in ctx and "new1" not in load_state(root)
         ctx = _with_entrypoint("cli", lambda: start("term1", "o-a"))  # Orca 안에서 연 터미널은 환경 변수만 물려받는다
@@ -3598,6 +3641,133 @@ def test_orca_chat_clear_gets_its_own_record():
     _with_entrypoint("orca", run)
     _with_entrypoint("cli", lambda: _in_chat("o-a", _stop, root, 47000, sid="term2"))
     assert "orca" not in load_state(root)["term2"]
+
+
+# ---- 0.8.0: 옮겨 간 폴더, 체크포인트 없는 /clear, 창 크기, 방치 시간
+
+def _hook(event, project, cwd, sid="s1", folder=None, env=None, **data):
+    """실제 훅처럼 main()으로 돌린다. cwd는 cd를 따라가고 CLAUDE_PROJECT_DIR은 시작한 폴더에 남는다. folder는 대화 기록이 놓인 폴더다."""
+    t = Path(folder or project) / f"t-{sid}.jsonl"
+    t.parent.mkdir(parents=True, exist_ok=True)
+    out = subprocess.run([sys.executable, __file__], capture_output=True, text=True,
+                         env={**os.environ, "CLAUDE_PROJECT_DIR": str(project), **(env or {})},
+                         input=json.dumps({"hook_event_name": event, "cwd": str(cwd), "session_id": sid,
+                                           "transcript_path": str(t), **data})).stdout
+    return json.loads(out) if out else None
+
+
+def _turn(folder, sid, prompt, tokens=47000):
+    _append(Path(folder) / f"t-{sid}.jsonl", dict(_user(prompt), uuid=os.urandom(4).hex()),
+            dict(_assistant("답", usage={"input_tokens": tokens}), uuid=os.urandom(4).hex()))
+
+
+def test_cd_to_another_folder_keeps_recording_and_clear_still_resumes():
+    root, away, other = _project(), Path(tempfile.mkdtemp()).resolve(), _project()
+    (root / "sub").mkdir()
+    _hook("SessionStart", root, root, source="startup")
+    for i, cwd in enumerate((root, root / "sub", away, other)):  # 꺼진 폴더로도, 켜진 다른 프로젝트로도 옮겨 간다
+        _turn(root, "s1", f"요청{i}", 47000 + i * 100000)
+        out = _hook("Stop", root, cwd)
+    assert "체크포인트" in _given(out) and str(root / DIR) in _given(out)
+    (root / DIR / ".pending-checkpoint-s1.md").write_text("### 다음 액션\n옮긴표식\n")
+    _turn(root, "s1", "끊긴요청")  # 옮겨 간 채로 끊고 /clear
+    _hook("SessionEnd", root, away, reason="clear")
+    assert all(f"요청{i}" in _log_text(root) for i in range(4)) and _log_text(other) == ""
+    ctx = _given(_hook("SessionStart", root, root, sid="s2", source="clear"))
+    assert "옮긴표식" in ctx and "끊긴요청" in ctx and load_state(root)["s2"]["from"] == "s1"
+
+
+def test_work_dir_follows_an_entered_worktree_but_not_a_visited_one():
+    main, wt = _worktree()
+    (wt / "sub").mkdir()
+    chats = lambda d: "/x/projects/" + re.sub(r"[^A-Za-z0-9]", "-", str(d)) + "/s.jsonl"
+    at = lambda project, *a, **kw: _with_env({"CLAUDE_PROJECT_DIR": str(project)}, lambda: work_dir(*a, **kw))
+    assert at(main, str(wt / "sub"), chats(wt)) == str(wt / "sub")  # EnterWorktree
+    assert at(main, str(wt / "sub"), chats(main)) == str(main)  # cd만 했다
+    assert at("", str(wt), chats(wt)) == str(wt)  # 값을 주지 않는 버전은 예전처럼
+    off, on = Path(tempfile.mkdtemp()).resolve(), _project()
+    assert at(off, str(on), chats(off)) == str(on)  # 시작한 폴더가 꺼져 있으면 예전처럼 cwd
+    assert at(off, str(on), chats(off), init=True) == str(off)  # 켤 때는 옮겨 간 폴더를 켜지 않는다
+
+
+def test_bot_thread_that_moved_to_a_project_is_still_a_bot_chat():
+    def run(root):
+        env, project = {"HOME": str(root.parents[2]), "CLAUDE_CODE_ENTRYPOINT": "orca", "ORCA_AGENT_SESSION_ID": "o"}, _project()
+        for title, logged in (("배포 스레드", False), (ORCA_HOME, True)):
+            _titled(root, title, title)
+            for tokens in (250000, 400000):
+                _turn(root, title, "옮긴요청", tokens)
+                out = _hook("Stop", root, project, sid=title, env=env)
+            assert bool(out) == logged and ("옮긴요청" in _log_text(root)) == logged
+        shutil.rmtree(root / DIR)  # 봇 폴더가 꺼져 있어도 스레드가 다른 프로젝트에 기록되면 안 된다
+        _turn(root, "배포 스레드", "꺼진요청", 500000)
+        assert _hook("Stop", root, project, sid="배포 스레드", env=env) is None and _log_text(project) == ""
+    _bot(run)
+
+
+def test_commands_act_on_the_project_the_chat_started_in():
+    start = Path(tempfile.mkdtemp()).resolve()
+    (start / "sub").mkdir()
+    run = lambda *a, project=start: subprocess.run([sys.executable, __file__, "--project", str(project), *a], cwd=start / "sub",
+                                                   capture_output=True, text=True).stdout
+    assert str(start / DIR) in run("--init") and (start / DIR).is_dir() and not (start / "sub" / DIR).exists()
+    assert str(start / DIR) in run("--handoff-path") and "켰습니다" in run("--secure", "on") and "껐습니다" in run("--stop")
+    assert (start / DIR / "disabled").exists()
+    shutil.rmtree(start / DIR)
+    assert str(start / "sub" / DIR) in run("--init", project="")  # 값이 비면(예전 Claude Code) 예전처럼 cwd
+    for doc in (Path(__file__).resolve().parent.parent / "commands").glob("*.md"):
+        assert 'session_hook.py" --project "${CLAUDE_PROJECT_DIR}" --' in doc.read_text(), doc.name
+
+
+def test_clear_without_a_checkpoint_keeps_to_its_own_turns():
+    root = _project()
+    _two_terminals(root)
+
+    def clear(sid):
+        _capture(on_session_end, {"cwd": str(root), "session_id": sid, "reason": "clear"})
+        return _given(_capture(on_session_start, {"cwd": str(root), "source": "clear", "session_id": sid + "2"}))
+    _write_log(root, "2026-11-05", "\n## 2026-11-05 09:00 turn session=cccc3333\n**요청:** C턴표식\n")  # 며칠 전이어도 자기 것이다
+    _write_log(root, "2026-11-08", "\n## 2026-11-08 09:00 turn session=bbbb2222\n**요청:** B어제\n")
+    ctx = clear("cccc3333")
+    assert "C턴표식" in ctx and not any(m in ctx for m in ("A작업", "B작업", "A턴", "B턴", "옛형식", "다른 터미널"))
+    ctx = clear("dddd4444")  # 아무것도 남기지 않았다
+    assert "B작업표식" in ctx and "다른 터미널 기록" in ctx and "물어보세요" in ctx
+    assert "다른 터미널 기록" not in clear("aaaa1111")
+
+
+def test_window_size_comes_from_config_then_hook_then_default():
+    root = _project()
+    size = lambda w: load_config(root, w)["context_window"]
+    assert size(200000) == 200000 and size(None) == size(0) == size("x") == size(True) == 1000000
+    (root / DIR / "config.json").write_text('{"context_window": 500000}')
+    assert size(200000) == 500000
+
+
+def test_small_window_recommends_in_time_but_not_every_turn():
+    def run(window):
+        root, asked = _project(), []
+        for tokens in range(20000, 101000, 10000):
+            _turn(root, "s1", "요청", tokens)
+            if _hook("Stop", root, root, context_window={"context_window_size": window}):
+                asked.append(tokens)
+        return asked
+    assert run(200000) == [40000, 60000, 80000, 100000]
+    assert run(1000000) == [70000]
+    assert decide_checkpoint({**CFG, "checkpoint_every_pct": 1}, {"last_ckpt": 0}, 10000) == "checkpoint"  # 1M에서 직접 줄인 간격은 그대로
+
+
+def test_idle_time_counts_from_the_last_reply():
+    ago = lambda m: (datetime.now(timezone.utc) - timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    for stopped in (False, True):  # 답 뒤에 붙은 줄까지 Stop이 이미 읽고 지나갔어도 잰다
+        root = _project()
+        t = root / "t-s1.jsonl"
+        _append(t, dict(_assistant("답", usage=USAGE), uuid="a1", timestamp=ago(55)),
+                {"type": "attachment", "uuid": "h1", "timestamp": ago(55)})
+        if stopped:
+            _capture(on_stop, {"cwd": str(root), "session_id": "s1", "transcript_path": str(t)})
+        _append(t, {"type": "queue-operation", "timestamp": ago(0)})  # Orca가 압축을 맡기며 남기는 줄
+        _compact(root, "s1", "manual", str(t))
+        assert re.search(r"trigger=manual .*idle=5[45]\b", _log_text(root)), _log_text(root)
 
 
 def test_hooks_json_covers_every_handler():
@@ -3739,6 +3909,8 @@ def test_restore_does_not_treat_suggestions_as_approved():
 
 
 def selftest():
+    for name in ("CLAUDE_PROJECT_DIR", "CLAUDE_CODE_SESSION_ID"):
+        os.environ.pop(name, None)  # 시험을 돌리는 Claude Code의 값에 흔들리지 않게
     os.environ["CLAUDE_CODE_ENTRYPOINT"] = "cli"  # 어디서 돌려도 대화형 기준으로 검사한다
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0
@@ -3753,17 +3925,20 @@ def selftest():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--project"]:  # 슬래시 명령의 셸에는 CLAUDE_PROJECT_DIR이 없어 명령 문서가 인자로 넘긴다 (2.1.354 실측)
+        os.environ["CLAUDE_PROJECT_DIR"] = "".join(sys.argv[2:3])
+        del sys.argv[1:3]
     if "--selftest" in sys.argv:
         selftest()
     elif "--init" in sys.argv:
-        print(cli_init(os.getcwd()))
+        print(cli_init(cli_dir(init=True)))
     elif "--stop" in sys.argv:
-        print(cli_stop(os.getcwd()))
+        print(cli_stop(cli_dir()))
     elif "--handoff-path" in sys.argv:
-        print(cli_handoff_path(os.getcwd(), datetime.now(), os.environ.get("CLAUDE_CODE_SESSION_ID")))
+        print(cli_handoff_path(cli_dir(), datetime.now(), os.environ.get("CLAUDE_CODE_SESSION_ID")))
     elif "--brief-path" in sys.argv:
-        print(cli_brief_path(os.getcwd()))
+        print(cli_brief_path(cli_dir()))
     elif "--secure" in sys.argv:
-        print(cli_secure(os.getcwd(), " ".join(sys.argv[sys.argv.index("--secure") + 1:])))
+        print(cli_secure(cli_dir(), " ".join(sys.argv[sys.argv.index("--secure") + 1:])))
     else:
         main()

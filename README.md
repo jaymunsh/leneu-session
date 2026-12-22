@@ -15,12 +15,12 @@ Long tasks outlive a single context window. Waiting for auto-compact means summa
 | Injected after `/clear` (estimated tokens) | Median about 6,200, maximum about 8,200. **More than 0.5.4** (about 5,600 / 7,100) |
 | What one checkpoint adds to the context | Median 2,652 tokens, maximum 5,673 (127 checkpoints from before 0.6.0) |
 | 0.5.4 → 0.6.0 after `/clear` (Haiku, 5–6 runs per condition) | Broke a "don't touch" instruction 11/11 → **0/10**, answered about old commands and decisions correctly 13/22 → **20/20**, made an unapproved doc edit 5/5 → **0/5** |
-| Self-test | 196/196 passed |
+| Self-test | 204/204 passed |
 
 Measured on 2026-12-22 on an M1 Max with macOS 27.2.1 and Claude Code 2.1.354. The comparison has few runs, in situations written by the author. Methods and limits are in [docs/measurements.md](docs/measurements.md).
 
 ```
-/leneu-init                        once per project
+/leneu-session:leneu-init          once per project
   ... work as usual ...            turns and checkpoints are recorded for you
 "새 대화 시작 추천 (/clear)"        the plugin suggests it, you decide when
 /clear
@@ -69,13 +69,13 @@ git clone https://github.com/jaymunsh/leneu-session.git
 claude --plugin-dir ./leneu-session
 ```
 
-**Use the full command names, or pick from the menu.** Type `/leneu` and choose the command, or type `/leneu-session:leneu-stop` in full. Short names such as `/leneu-stop` were unreliable in testing: one attempt returned `Unknown command`. Check the running command before pressing Enter. This README uses short names for readability.
+**Use the full command names, or pick from the menu.** Type `/leneu` and choose the command, or type `/leneu-session:leneu-stop` in full. Short names without the `leneu-session:` prefix were unreliable in testing: one attempt returned `Unknown command`. Check the running command before pressing Enter.
 
 ## The flow in detail
 
 ```
 ── Session 1 ──────────────────────────────────────────
-  > /leneu-init                 turn it on for this project
+  > /leneu-session:leneu-init   turn it on for this project
 
   (you work)                    each turn is appended to today's log
 
@@ -120,13 +120,15 @@ Done criteria keep a resumed session from stopping early or running past the goa
 
 | Start | What Claude receives |
 |---|---|
-| `/clear` | The latest checkpoint or handoff, plus the turns after it |
+| `/clear` | This terminal's latest checkpoint or handoff, plus the turns after it. With no checkpoint yet, just its own turns |
 | New session | The same, with its age. If it's over 24 hours old, Claude asks whether to continue before acting on it. If other terminals in the same folder saved checkpoints in the last 24 hours, they're listed in one line each and Claude asks which to continue |
 | After compaction | This chat's latest checkpoint and the turns after it, to restore decisions and dead ends the summary may have dropped. Claude carries on without briefing you. A chat with no record of its own gets nothing. A forked chat gets the original chat's record (or the folder's newest, if the original is unknown), marked as possibly another chat's |
 | Resume or fork | Nothing, since the conversation is already present |
 | `claude -p` | Nothing. Turns are still logged, but no checkpoints are requested |
 
-**Several terminals on one folder.** Each record carries a session tag, and each `/clear` remembers which session it continues. A terminal's `/clear` therefore restores its own latest checkpoint or handoff and its own turns, even when another terminal saved something more recently or the session you just cleared never saved a checkpoint. Worktrees have separate folders and never mix. An Orca chat picks up its own records after `/clear` too.
+**Several terminals on one folder.** Each record carries a session tag, and each `/clear` remembers which session it continues. A terminal's `/clear` therefore restores its own latest checkpoint or handoff and its own turns, even when another terminal saved something more recently or the session you just cleared never saved a checkpoint. Only if a terminal has no record at all does it get the folder's newest one, marked as another terminal's, and Claude asks before continuing. Worktrees have separate folders and never mix. An Orca chat picks up its own records after `/clear` too.
+
+**Changing folders doesn't stop the recording.** If Claude runs `cd` into another folder, records still go to the project you started in. If it moves into a worktree partway through (`EnterWorktree`), that worktree is the project from then on. A brand-new worktree is turned on at the next `/clear` or new session, so nothing is recorded there until then.
 
 **Your own words come along too.** What you said recently in the same chain of sessions is taken verbatim from the logs, up to 2,000 characters in total, in time order. This keeps an instruction like "don't touch this file" even if the checkpoint dropped it. Words already in the later turns or the checkpoint, short replies like "ok", text inserted by Orca and mail from other agents are left out. After compaction, only what you said in this chat is used. The checkpoint and later turns come first, and your words only use the leftover room.
 
@@ -151,13 +153,13 @@ Turned on in an Orca bot folder (`~/.orca/bots/<bot>`), it runs in bot mode: onl
 
 | Command | What it does |
 |---|---|
-| `/leneu-init` | Turns the plugin on for this project. Re-enables a stopped project and keeps its records. |
-| `/leneu-stop` | Turns it off. Records are kept. |
-| `/leneu-handoff [focus]` | Writes a handoff now and gives you a prompt to paste. |
-| `/leneu-brief [--test]` | Writes a document explaining the whole project to an outside reader. |
-| `/leneu-secure [on\|off\|add\|remove\|list]` | Masks personal data, internal addresses and words you choose in the records. |
+| `/leneu-session:leneu-init` | Turns the plugin on for this project. Re-enables a stopped project and keeps its records. |
+| `/leneu-session:leneu-stop` | Turns it off. Records are kept. |
+| `/leneu-session:leneu-handoff [focus]` | Writes a handoff now and gives you a prompt to paste. |
+| `/leneu-session:leneu-brief [--test]` | Writes a document explaining the whole project to an outside reader. |
+| `/leneu-session:leneu-secure [on\|off\|add\|remove\|list]` | Masks personal data, internal addresses and words you choose in the records. |
 
-### `/leneu-handoff`: a manual handoff
+### `/leneu-session:leneu-handoff`: a manual handoff
 
 Checkpoints are automatic, so you only need this when you want a record right now, or when you're continuing somewhere the hooks aren't running, such as another agent or machine. The final output is one line, with an absolute path:
 
@@ -165,11 +167,11 @@ Checkpoints are automatic, so you only need this when you want a record right no
 /Users/me/projects/foo/.leneu-session/handoffs/handoff-20261109-1430-6f74a221.md 읽고 검증한 뒤 이어서 진행해줘.
 ```
 
-(The prompt is Korean for "read this, verify it, and continue.") You can narrow it with an argument: `/leneu-handoff auth refactor only`. A new handoff also resets the checkpoint interval, so you won't get a duplicate checkpoint right after it. Running it in a project that was never initialized creates the folder but leaves automatic recording off.
+(The prompt is Korean for "read this, verify it, and continue.") You can narrow it with an argument: `/leneu-session:leneu-handoff auth refactor only`. A new handoff also resets the checkpoint interval, so you won't get a duplicate checkpoint right after it. Running it in a project that was never initialized creates the folder but leaves automatic recording off.
 
-### `/leneu-brief`: explaining the project to someone else
+### `/leneu-session:leneu-brief`: explaining the project to someone else
 
-`/leneu-handoff` passes on *the work in progress*. `/leneu-brief` explains *the project itself* to a reader who has never opened the repository, and writes `.leneu-session/project-brief.md`.
+`/leneu-session:leneu-handoff` passes on *the work in progress*. `/leneu-session:leneu-brief` explains *the project itself* to a reader who has never opened the repository, and writes `.leneu-session/project-brief.md`.
 
 - **It stands alone.** The reader may not have the repository, so it doesn't rely on pointers like "see the README".
 - **It labels its evidence.** Each claim is marked `[실행]` (ran it), `[코드]` (read the code) or `[기록]` (from logs or conversation), so a guess doesn't get passed along as fact.
@@ -177,7 +179,7 @@ Checkpoints are automatic, so you only need this when you want a record right no
 - **It updates in place.** Later runs read only what changed since the recorded commit. Architecture decisions and pitfalls are always carried forward, because they can't be recovered from the repository.
 - **`--test` checks for gaps.** A subagent reads only the brief, tries to answer how to run the project and where to start, and any gaps get filled in. This costs extra tokens, so it's off by default.
 
-### `/leneu-secure`: working with sensitive material
+### `/leneu-session:leneu-secure`: working with sensitive material
 
 Turn this on while working on confidential or shareable material, such as internal documents. Recording continues, but values are masked before they're written to logs, checkpoints and handoffs:
 
@@ -191,11 +193,11 @@ Turn this on while working on confidential or shareable material, such as intern
 | Words you add: company, client, project or people names | `[지정어-1]`, `[지정어-2]`, … |
 
 ```
-/leneu-secure                         turn it on
-/leneu-secure add ACME, Project Blue  add words, separated by commas
-/leneu-secure remove ACME
-/leneu-secure list
-/leneu-secure off                     turn it off; the word list is kept
+/leneu-session:leneu-secure                         turn it on
+/leneu-session:leneu-secure add ACME, Project Blue  add words, separated by commas
+/leneu-session:leneu-secure remove ACME
+/leneu-session:leneu-secure list
+/leneu-session:leneu-secure off                     turn it off; the word list is kept
 ```
 
 - **Checkpoints point instead of copying.** Claude is asked to reference confidential documents by path and section rather than quote them, and to name people and companies by role.
@@ -210,17 +212,17 @@ Create `.leneu-session/config.json` if you need to. Every key is optional, and i
 
 | Key | Default | Meaning |
 |---|---|---|
-| `context_window` | `1000000` | Context window size in tokens. **It can't be detected automatically.** |
+| `context_window` | `1000000` | Context window size in tokens. Without this key, the size Claude Code reports is used (2.1.345 or newer), and `1000000` on older versions. |
 | `clear_recommend_pct` | `30` | Recommend `/clear` at the end of the first turn past this percentage of the window, then at each later checkpoint. |
-| `checkpoint_every_pct` | `5` | Request a checkpoint each time context grows by this percentage of the window. |
+| `checkpoint_every_pct` | `5` | Request a checkpoint each time context grows by this percentage of the window. On windows smaller than 1M, checkpoints are at least 20K tokens apart. |
 | `keep_log_days` | `0` | Delete daily logs older than this many days at session start. `0` keeps them forever. |
-| `keep_handoffs` | `0` | When `/leneu-handoff` runs, keep only this many newest handoffs and delete the rest. `0` keeps them all. |
+| `keep_handoffs` | `0` | When `/leneu-session:leneu-handoff` runs, keep only this many newest handoffs and delete the rest. `0` keeps them all. |
 
 With the defaults, a checkpoint is requested about every 50K tokens, and the recommendation appears at the end of the first turn past 300K. Hooks only run between turns, so one long turn can overshoot the threshold.
 
 On 1M-window models auto-compact fires at about 37–40% (367K–400K), so the 30% recommendation comes first. The point is Claude Code's auto-compact window (`modelSettings.<model>.autoCompactWindow` in `~/.claude/settings.json`, or `CLAUDE_CODE_AUTO_COMPACT_WINDOW`) minus a 33K buffer: `400000` compacts at about 367K. Check it with `/context`. Keep it above 300K, or the recommendation never comes first. Compaction while you're away (200K or more, idle about an hour) can't be headed off by a recommendation; the checkpoints written every 5% and the restore right after compaction cover it.
 
-**If you use a 200K window, change this.** Otherwise auto-compact may fire before any recommendation appears:
+**On a 200K window**, the defaults recommend `/clear` past 60K and request a checkpoint about every 20K. If that's too early for you, raise the percentage. With Claude Code older than 2.1.345, also set the window size, or auto-compact may fire before any recommendation appears:
 
 ```json
 {"context_window": 200000, "clear_recommend_pct": 45}
@@ -238,13 +240,13 @@ Nothing until you run a command that needs it.
 <your project>/.leneu-session/
 ├── .gitignore              # contains *, so the whole folder stays out of git
 ├── logs/YYYY-MM-DD.md      # turns and checkpoints, append-only (see keep_log_days)
-├── handoffs/handoff-*.md   # from /leneu-handoff, named with the session (see keep_handoffs)
-├── project-brief.md        # from /leneu-brief, updated in place
+├── handoffs/handoff-*.md   # from /leneu-session:leneu-handoff, named with the session (see keep_handoffs)
+├── project-brief.md        # from /leneu-session:leneu-brief, updated in place
 ├── config.json             # optional
-├── secure.json             # /leneu-secure state and word list
+├── secure.json             # /leneu-session:leneu-secure state and word list
 ├── hook-errors.log         # hook failures, reported at next session start
 ├── hook-errors.old.log     # failures already reported
-├── disabled                # present while /leneu-stop is in effect
+├── disabled                # present while /leneu-session:leneu-stop is in effect
 ├── .state.json             # read position and token baseline per session
 └── .pending-checkpoint-<session>.md  # brief stop for a checkpoint on its way to the log, one per session
 ```
@@ -301,11 +303,11 @@ Some design decisions worth knowing:
 
 ## Safety and privacy
 
-- **Off by default.** Nothing is recorded in a project until you run `/leneu-init`. It refuses to run in your home folder, where it would apply to every folder below it.
+- **Off by default.** Nothing is recorded in a project until you run `/leneu-session:leneu-init`. It refuses to run in your home folder, where it would apply to every folder below it.
 - **Stays local.** The plugin sends nothing anywhere itself. The restored record does enter your Claude conversation as context.
 - **Excluded from git.** The folder contains its own `.gitignore`. Logs can quote your prompts and results, so keep it that way unless you mean to share them.
 - **Narrow auto-approval.** Only `.pending-checkpoint-<session>.md` files directly in the folder and direct `handoff-*.md` children of `handoffs/` are approved, and paths are resolved first so symlinks can't point elsewhere. Your own deny and ask rules still apply.
-- **Limited secret masking.** Records always mask common formats: `sk-…`, `ghp_…`, `github_pat_…`, `AKIA…`, `Bearer …` and `xoxb-`/`xoxp-…`. A password pasted without a recognizable format is not masked. For personal data and confidential material, use `/leneu-secure`.
+- **Limited secret masking.** Records always mask common formats: `sk-…`, `ghp_…`, `github_pat_…`, `AKIA…`, `Bearer …` and `xoxb-`/`xoxp-…`. A password pasted without a recognizable format is not masked. For personal data and confidential material, use `/leneu-session:leneu-secure`.
 - **A committed `.leneu-session/` turns the plugin on.** The folder's presence is the switch, so a repository that commits it activates the plugin and has its contents injected, much like a `CLAUDE.md`.
 - **Your settings are untouched.** Hooks ship inside the plugin, and `settings.json` isn't changed.
 
@@ -317,9 +319,9 @@ Some design decisions worth knowing:
 - **Your words are only as complete as the log.** Requests are cut at 400 characters, so the end of a long instruction can be missing. Text that another program types into the terminal can't be told apart from yours.
 - **The model adds the `[오너 요청]` labels, so they can be wrong.** In testing, 1 of 15 checkpoints had a wrong one. Older checkpoints have no labels.
 - **A fresh `claude` can't tell which terminal it continues.** It restores the newest record and lists the other terminals' recent work, so Claude asks before continuing. After a `/clear`, each terminal follows its own chain.
-- **`context_window` is manual.** The hook input doesn't include it.
+- **Before 2.1.345, Claude Code doesn't report the window size.** Set `context_window` yourself on those versions.
 - **Non-interactive detection relies on an undocumented value.** `CLAUDE_CODE_ENTRYPOINT` is `sdk-cli` under `claude -p`. If it's missing, the session is treated as interactive.
-- **Other agents aren't supported yet.** Claude Code comes first, with Codex and others possible later. `/leneu-handoff` already produces a plain file any agent can read.
+- **Other agents aren't supported yet.** Claude Code comes first, with Codex and others possible later. `/leneu-session:leneu-handoff` already produces a plain file any agent can read.
 
 Skill and command instructions are written in Korean. Claude replies in whatever language you use, though some fixed lines and log labels stay Korean.
 
@@ -329,7 +331,7 @@ leneu-session succeeds [jay-session](https://github.com/jaymunsh/jay-claude).
 
 | | jay-session | leneu-session |
 |---|---|---|
-| Handoff | Manual `/jay-new` | Automatic checkpoints, with `/leneu-handoff` when you want one |
+| Handoff | Manual `/jay-new` | Automatic checkpoints, with `/leneu-session:leneu-handoff` when you want one |
 | After `/clear` | Injects a path, then Claude reads the file | Injects the record and later turns directly |
 | `/clear` timing | Your call | A recommendation at a configurable threshold |
 | Log | Monthly `devlog.md` | Daily files, always part of the resume |
@@ -344,8 +346,8 @@ claude plugin disable jay-session@jay-claude
 ## Turning things off
 
 ```
-/leneu-stop                 stop recording here and keep the records
-/leneu-init                 turn it back on
+/leneu-session:leneu-stop   stop recording here and keep the records
+/leneu-session:leneu-init   turn it back on
 ```
 
 Turns made while it's off are never logged, including after you turn it back on. To delete everything for a project, remove its `.leneu-session/` folder. To remove the plugin:
