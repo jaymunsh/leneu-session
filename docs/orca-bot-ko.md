@@ -21,7 +21,7 @@ cd ~/.orca/bots/<봇> && python3 <플러그인 경로>/scripts/session_hook.py -
 | | 일반 Claude Code | 봇 홈 채팅 | 봇 스레드·자동화 대화 |
 |---|---|---|---|
 | 턴 기록, 체크포인트 | 함 | 함 | 하지 않음 |
-| 컨텍스트가 찼을 때 | `/clear` 권고 | "새로 시작해줘"라고 말해 달라고 안내 | 아무것도 붙이지 않음 |
+| 컨텍스트가 찼을 때 | "새 대화 시작 추천 (/clear)" | "새 대화 시작 추천" | 아무것도 붙이지 않음 |
 | 이어받기 | `/clear` 직후 | `orca bot new-chat` 으로 열린 새 홈 채팅 | 없음 |
 | 압축 직후 복원 | 함 | 함 | 하지 않음 |
 
@@ -33,7 +33,7 @@ cd ~/.orca/bots/<봇> && python3 <플러그인 경로>/scripts/session_hook.py -
 
 - **봇 모드:** `CLAUDE_CODE_ENTRYPOINT=orca` 이고 폴더가 `~/.orca/bots/` 아래일 때입니다. 일반 프로젝트에서 도는 Orca 워커는 해당하지 않습니다.
 - **홈 채팅:** 대화 기록에 Orca가 마지막으로 붙인 대화 이름(지금 이름)이 `Home` 이면 홈 채팅입니다. Orca가 fork한 홈 채팅은 앞에 이전 대화가 복사된 뒤 `Home (fork)`, 이어서 `Home` 이 붙으므로 기록을 끝에서부터 읽습니다. 이름이 `Home` 에서 다른 이름으로 바뀌면 더는 홈 채팅으로 보지 않습니다. 자동화 대화는 `Tidy-up`, `Look around` 같은 다른 이름이 붙습니다. 이름이 아직 없는 대화는 홈 채팅으로 보지 않습니다.
-- **새 홈 채팅의 시작:** 시작 시점에는 대화 기록 파일이 아직 없습니다. 그래서 이 대화의 Orca id(`ORCA_AGENT_SESSION_ID`)가 `orca bot chats` 의 홈 채팅 id와 같은지 확인합니다. `new-chat` 표식이 있을 때만 묻습니다.
+- **새 홈 채팅의 시작:** 시작 시점에는 대화 기록 파일이 아직 없습니다. 그래서 훅이 받는 대화 이름(`session_title`)이 `Home` 인지 봅니다. 이름이 오지 않으면 이 대화의 Orca id(`ORCA_AGENT_SESSION_ID`)가 `orca bot chats` 의 홈 채팅 id와 같은지 확인합니다. `new-chat` 표식이 있을 때만 묻습니다.
 - **`new-chat` 감지:** PreToolUse 훅이 `Bash(*bot new-chat*)` 조건으로 이 명령에서만 실행됩니다. 다른 Bash 호출에서는 스크립트를 띄우지 않습니다.
 
 ## 알려진 한계
