@@ -70,22 +70,6 @@ SECRET = re.compile(
     r"\bsk-[\w-]{16,}|\bghp_\w{16,}|\bgithub_pat_\w{10,}|\bAKIA[0-9A-Z]{16}\b"
     r"|\bBearer\s+[\w.~+/-]{10,}|\bxox[bp]-[\w-]{8,}"
 )
-# 보안 모드에서만 가린다. 순서가 중요하다: 긴 형식(이메일·카드)을 먼저 가려야 짧은 형식이 그 일부를 먹지 않는다
-SECURE_RULES = [
-    (re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"), "[이메일]"),
-    (re.compile(r"(?<![\w.-])(?:https?://)?[\w-]+(?:\.[\w-]+)*\.(?:internal|corp|local|intra|lan)(?![\w.-])"
-                r"(?:[:/][^\s)\]>\"']*)?"), "[내부주소]"),
-    (re.compile(r"(?<!\d)\d{6}-[1-8]\d{6}(?!\d)"), "[주민번호]"),
-    (re.compile(r"(?<!\d)\d{4}[- ]\d{4}[- ]\d{4}[- ]\d{4}(?!\d)"), "[카드번호]"),
-    (re.compile(r"(?<![\d+])(?:\+82[- ]?|0)1[016789][- .]?\d{3,4}[- .]?\d{4}(?!\d)"
-                r"|(?<![\d+])0(?:2|[3-6]\d)[- .]\d{3,4}[- .]\d{4}(?!\d)"), "[전화번호]"),
-    (re.compile(r"(?<![\d-])\d{2,6}-\d{2,6}-\d{2,7}(?![\d-])"), "[계좌번호]"),
-    (re.compile(r"(?<![\d.])(?:10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2})"
-                r"(?![\d.])"), "[내부IP]"),
-    # 대소문자와 숫자가 섞인 긴 문자열. 커밋 해시·UUID(소문자 16진)와 경로는 건드리지 않는다
-    (re.compile(r"(?<![\w/.-])(?=[\w-]*[a-z])(?=[\w-]*[A-Z])(?=[\w-]*\d)[\w-]{32,}(?![\w/.-])"), "[토큰]"),
-]
-CONFIDENTIAL = re.compile(r"대외비|기밀|사내\s*(?:한정|전용)|confidential|internal use only|do not distribute|\bNDA\b", re.I)
 # 백그라운드 Bash·모니터는 기다리지 않는다. 개발 서버처럼 끝나지 않는 명령이 흔하다 (실제 기록 13세션 중 다수)
 NO_WAIT_TASKS = {"shell", "monitor"}
 DONE_STATUSES = {"completed", "failed", "killed", "stopped"}
@@ -147,14 +131,6 @@ def load_config(root, window=None):
         k: raw[k] if isinstance(raw.get(k), (int, float)) and not isinstance(raw.get(k), bool) and raw[k] > 0 else v
         for k, v in defaults.items()
     }
-
-
-def load_secure(root, any_state=False):
-    """보안 모드 설정. 꺼져 있으면 None (any_state면 꺼져 있어도 지정어 목록을 준다)."""
-    raw = _read_json_dict(root / DIR / "secure.json")
-    terms = raw.get("terms") if isinstance(raw.get("terms"), list) else []
-    secure = {"enabled": raw.get("enabled") is True, "terms": [t for t in terms if isinstance(t, str) and t.strip()]}
-    return secure if secure["enabled"] or any_state else None
 
 
 def load_state(root):
@@ -400,29 +376,8 @@ def parse_turns(entries):
     return [t for t in turns[:-1] if not t["command"] or t["reply"] or t["tools"]] + turns[-1:]
 
 
-def redact(text, secure):
-    """가린 글과 가린 개수. 비밀값은 항상, 나머지는 보안 모드일 때만 가린다.
-    ponytail: 형식 있는 값과 지정어만 잡는다. 평문으로 쓴 기밀은 지정어와 체크포인트 지시문에 맡긴다."""
-    rules = [(SECRET, "[비밀값 가림]")] + (SECURE_RULES if secure else [])
-    terms = secure["terms"] if secure else []
-    if terms:
-        index = {t.lower(): i for i, t in reversed(list(enumerate(terms, 1)))}
-        alts = "|".join(re.escape(t) for t in sorted(index, key=len, reverse=True))
-        rules.append((re.compile(alts, re.I), lambda m: f"[지정어-{index[m.group().lower()]}]"))
-    hits = 0
-    for pattern, label in rules:
-        def replace(m):
-            nonlocal hits
-            if label == "[계좌번호]" and sum(c.isdigit() for c in m.group()) < 10:  # 날짜(2026-11-12) 등
-                return m.group()
-            hits += 1
-            return label(m) if callable(label) else label
-        text = pattern.sub(replace, text)
-    return text, hits
-
-
 def mask_secrets(text):
-    return redact(text, None)[0]
+    return SECRET.sub("[비밀값 가림]", text)
 
 
 def _clip(s, n, tail=False):
@@ -432,13 +387,13 @@ def _clip(s, n, tail=False):
     return "…" + s[1 - n:] if tail else s[: n - 1] + "…"
 
 
-def render_turn(turn, now, secure=None, session=None):
+def render_turn(turn, now, session=None):
     """가린 뒤에 자른다. 잘린 비밀값 조각은 패턴에 걸리지 않는다."""
     # 앞에 붙은 Orca 글을 두면 400자로 자를 때 오너의 말이 잘려 나간다. 큰 기록을 다 읽을 때 느려지지 않게 적을 턴만 뗀다
-    prompt, a = redact(owner_text(turn["prompt"]) or turn["prompt"], secure)
-    reply, b = redact(turn["reply"], secure)
-    files, c = redact(", ".join(turn["files"]), secure)
-    agents, d = redact(" · ".join(_clip(a, 80) for a in dict.fromkeys(turn.get("agents", []))), secure)
+    prompt = mask_secrets(owner_text(turn["prompt"]) or turn["prompt"])
+    reply = mask_secrets(turn["reply"])
+    files = mask_secrets(", ".join(turn["files"]))
+    agents = mask_secrets(" · ".join(_clip(a, 80) for a in dict.fromkeys(turn.get("agents", []))))
     tag = (f" session={session[:8]}" if session else "") + (f" model={turn['model']}" if turn.get("model") else "")
     lines = ["", f"## {now:%Y-%m-%d %H:%M} turn{tag}", f"**요청:** {_clip(prompt, 400)}"]
     if reply:
@@ -449,8 +404,6 @@ def render_turn(turn, now, secure=None, session=None):
         lines.append("**도구:** " + ", ".join(dict.fromkeys(turn["tools"])))
     if agents:
         lines.append("**위임:** " + _clip(agents, 400))
-    if secure and a + b + c + d:
-        lines.append(f"**보안:** {a + b + c + d}건 가림")
     return "\n".join(lines) + "\n"
 
 
@@ -473,11 +426,6 @@ def decide_checkpoint(cfg, sess, tokens):
     if tokens - sess["last_ckpt"] < every:
         return "none"
     return "checkpoint+clear" if over else "checkpoint"
-
-
-# 저장된 파일은 훅이 가린 뒤라 원문으로 Edit하면 실패한다 (2026-11-12 실측: Edit 4번 실패 후 다시 씀)
-SECURE_WRITER_NOTE = ("보안 모드: 기밀 문서 본문은 옮기지 말고 파일 경로·절 위치로 가리키며, 회사·고객·사람 이름은 역할로 씁니다. "
-                      "저장할 때 훅이 개인정보와 지정어를 자동으로 가리므로, 저장한 뒤 다시 고치지 마세요.")
 
 
 def pending_path(root, session=None):
@@ -504,8 +452,6 @@ def checkpoint_reason(root, recommend_clear, session=None, home=False):
         f"'{answer}'라고만 답하세요.",
         "### 헤더로 아래 순서대로, 해당 없는 항목은 빼고 6000자 이내, 비밀값 없이 씁니다: " + CHECKPOINT_SECTIONS,
     ]
-    if load_secure(root):
-        lines.append(SECURE_WRITER_NOTE)
     if recommend_clear and home:  # new-chat은 봇의 홈 채팅에만 있는 길이다
         lines.append("new-chat은 직접 실행하지 말고, 오너가 \"새로 시작해줘\"처럼 말할 때만 실행하세요.")
     return "\n".join(lines)
@@ -534,7 +480,7 @@ def consume_pending(root, tokens, session_id, transcript_path, now, pending=None
         return False
     body = pending.read_text(errors="replace").strip()
     if body:
-        body = redact(_demote(body), load_secure(root))[0]
+        body = mask_secrets(_demote(body))
         append_log(root, (
             f"\n## {now:%Y-%m-%d %H:%M} checkpoint tokens={tokens or '?'} session={session_id[:8]}\n"
             + (f"**원본:** {transcript_path}\n" if transcript_path else "")
@@ -730,9 +676,8 @@ def _record_turns(root, entries, sess, message, now, sid=None):
     turns = _new_turns(entries, sess.get("cursor"))
     if turns and message and message.strip() not in turns[-1]["reply"]:
         turns[-1]["reply"] = (turns[-1]["reply"] + "\n\n" + message.strip()).strip()
-    secure = load_secure(root)
     for turn in turns:
-        append_log(root, render_turn(turn, now, secure, sid), now)
+        append_log(root, render_turn(turn, now, sid), now)
 
 
 def _move_cursor(entries, sess):
@@ -858,7 +803,7 @@ def _tag(body):
 def owner_words(root, session, shown, room):
     """이 줄기에서 오너가 한 말을 최근 것부터 room자까지 골라 시간순으로 준다. shown에 이미 있는 말은 뺀다.
     세션 표시가 없는 턴은 모델이 손으로 적은 것일 수 있어 쓰지 않는다."""
-    tags, secure, picked = {s[:8] for s in session}, load_secure(root), []
+    tags, picked = {s[:8] for s in session}, []
     for path in reversed(_log_files(root)):
         for dt, kind, body in reversed(list(_sections(path.read_text(errors="replace")))):
             request = re.search(r"^\*\*요청:\*\* (.*)$", body, re.M)
@@ -868,7 +813,7 @@ def owner_words(root, session, shown, room):
             if EMPTY_REPLY.fullmatch(re.sub(r"\[Image #\d+\]|^/\S+$|[\W\d_ㄱ-ㅎㅏ-ㅣ]", "", said)) or said in shown:
                 continue
             shown += "\n" + said
-            line = f"- {dt:%m-%d %H:%M} {redact(said, secure)[0]}"
+            line = f"- {dt:%m-%d %H:%M} {mask_secrets(said)}"
             room -= len(line) + 1
             if room < 0:
                 return picked[::-1]
@@ -1155,9 +1100,8 @@ def ensure_worktree(cwd):
     if not (main / DIR).is_dir() or (main / DIR / "disabled").exists():
         return None
     _create_folder(target)
-    for name in ("config.json", "secure.json"):
-        if (main / DIR / name).exists():
-            shutil.copy(main / DIR / name, target / DIR / name)
+    if (main / DIR / "config.json").exists():
+        shutil.copy(main / DIR / "config.json", target / DIR / "config.json")
     return target
 
 
@@ -1248,12 +1192,9 @@ def on_session_start(data):
         log_error(root, e)
     if bot and not context:  # 홈 채팅인지 모르는 대화에는 알림도 띄우지 않는다
         return
-    secure = load_secure(root)
-    notes = [new_errors(root)]
-    if secure:
-        notes.append(f"leneu-session 보안 모드 켜짐 (지정어 {len(secure['terms'])}개). 끄기: /leneu-session:leneu-secure off")
-    if any(notes):
-        output["systemMessage"] = "\n".join(n for n in notes if n)
+    errors = new_errors(root)
+    if errors:
+        output["systemMessage"] = errors
     if output:
         print(json.dumps(output, ensure_ascii=False))
 
@@ -1324,17 +1265,6 @@ def on_pre_tool_use(data):
     if not is_allowed_write(root, tool_input.get("file_path")):
         return
     out = {"hookEventName": "PreToolUse", "permissionDecision": "allow", "permissionDecisionReason": "leneu-session 기록"}
-    secure = load_secure(root)
-    if secure and isinstance(tool_input.get("content"), str):
-        content, hits = redact(tool_input["content"], secure)
-        out["updatedInput"] = dict(tool_input, content=content)
-        marks = list(dict.fromkeys(m.group() for m in CONFIDENTIAL.finditer(content)))
-        if marks:  # 무엇을 가려야 할지 패턴으로는 모른다. 사람이 보고 정한다
-            out["permissionDecision"] = "ask"
-            out["permissionDecisionReason"] = (
-                f"leneu-session 보안 모드: 기밀 표시({', '.join(marks)})가 있는 기록입니다. "
-                f"자동으로 {hits}건 가렸습니다. 이대로 저장할까요?"
-            )
     print(json.dumps({"hookSpecificOutput": out}, ensure_ascii=False))
 
 
@@ -1424,8 +1354,6 @@ def cli_handoff_path(cwd, now, session=None):
     lines = [str(handoffs / f"handoff-{now:%Y%m%d-%H%M}{tag}.md")]
     if old:
         lines.append(f"오래된 handoff {len(old)}개를 지웠습니다.")
-    if load_secure(folder.parent):
-        lines.append(SECURE_WRITER_NOTE)
     return "\n".join(lines)
 
 
@@ -1438,41 +1366,6 @@ def cli_stop(cwd):
         f"leneu-session을 껐습니다: {folder}\n기록은 그대로 남아 있습니다. "
         "다시 켜려면 /leneu-session:leneu-init, 완전히 지우려면 폴더를 직접 삭제하세요."
     )
-
-
-SECURE_USAGE = ("사용법: /leneu-session:leneu-secure [on | off | add 단어, 단어 | remove 단어 | list]\n"
-                "지정어는 쉼표로 나눕니다. 예: add 회사명, 고객사, 프로젝트 코드명")
-
-
-def cli_secure(cwd, args):
-    folder = _project_dir(cwd) / DIR
-    if not folder.is_dir() or (folder / "disabled").exists():
-        return "이 프로젝트에서 leneu-session이 켜져 있지 않습니다. 먼저 /leneu-session:leneu-init 으로 켜세요."
-    root = folder.parent
-    secure = load_secure(root, any_state=True)
-    cmd, _, rest = (args or "").strip().partition(" ")
-    words = [w.strip() for w in rest.split(",") if w.strip()]
-    cmd = cmd.lower() or "on"
-    if cmd == "on":
-        secure["enabled"] = True
-    elif cmd == "off":
-        secure["enabled"] = False
-    elif cmd == "add":
-        secure["terms"] += [w for w in words if w.lower() not in {t.lower() for t in secure["terms"]}]
-    elif cmd == "remove":
-        drop = {w.lower() for w in words}
-        secure["terms"] = [t for t in secure["terms"] if t.lower() not in drop]
-    elif cmd not in ("list", "status"):
-        return SECURE_USAGE
-    (folder / "secure.json").write_text(json.dumps(secure, ensure_ascii=False, indent=1))
-
-    terms = ", ".join(secure["terms"]) or "없음"
-    if cmd == "on":
-        return ("보안 모드를 켰습니다. 기록에서 이메일·전화번호·주민/카드/계좌번호·내부 IP와 주소·긴 토큰, "
-                f"지정어를 가리고, 기밀 표시가 있는 체크포인트는 저장 전에 묻습니다.\n지정어: {terms}\n{SECURE_USAGE}")
-    if cmd == "off":
-        return f"보안 모드를 껐습니다. 다음 턴부터 평소대로 기록합니다. 지정어({terms})는 다시 켤 때를 위해 남겨 둡니다."
-    return f"보안 모드: {'켜짐' if secure['enabled'] else '꺼짐'}\n지정어: {terms}"
 
 
 HANDLERS = {
@@ -1710,9 +1603,9 @@ def test_render_turn_format_and_clipping():
 
 
 def test_render_turn_masks_before_clipping():
-    out = render_turn({"prompt": "sk-ant-abc123def456ghi", "reply": "", "tools": [], "files": []},
-                      datetime(2026, 11, 9))
-    assert "sk-ant" not in out
+    key = "sk-ant-abc123def456ghi"
+    out = render_turn({"prompt": key, "reply": key, "tools": [], "files": [key], "agents": [key]}, datetime(2026, 11, 9))
+    assert "sk-ant" not in out and out.count("[비밀값 가림]") == 4
 
 
 def test_append_log_by_date_appends_only():
@@ -2703,113 +2596,6 @@ def test_consume_pending_keeps_code_blocks():
     assert len(list(_sections(_log_text(root)))) == 1  # 코드 블록 속 가짜 헤더는 절을 만들지 않는다
 
 
-# ---- 보안 모드
-
-def _secure(root, terms=()):
-    (root / ".leneu-session" / "secure.json").write_text(json.dumps({"enabled": True, "terms": list(terms)}))
-    return load_secure(root)
-
-
-def test_redact_hides_personal_and_internal_values():
-    s = {"enabled": True, "terms": ["ACME", "프로젝트 블루"]}
-    cases = {
-        "kim.lee@acme-corp.co.kr": "[이메일]", "010-1234-5678": "[전화번호]", "+82 10-1234-5678": "[전화번호]",
-        "900101-1234567": "[주민번호]", "1234-5678-9012-3456": "[카드번호]", "110-123-456789": "[계좌번호]",
-        "192.168.0.12": "[내부IP]", "10.2.3.4": "[내부IP]", "https://wiki.corp/x/y": "[내부주소]",
-        "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY": "[토큰]", "sk-ant-abc123def456ghi": "[비밀값 가림]",
-    }
-    for raw, label in cases.items():
-        out, n = redact(f"값은 {raw} 입니다", s)
-        assert raw not in out and label in out and n == 1, (raw, out)
-    out, n = redact("acme와 프로젝트 블루, 다시 ACME", s)
-    assert out == "[지정어-1]와 [지정어-2], 다시 [지정어-1]" and n == 3
-
-
-def test_redact_keeps_ordinary_text():
-    s = {"enabled": True, "terms": []}
-    text = ("2026-11-12 14:30 v0.2.0 0c1ab1c 커밋, 6f74a221-d734-482d-ae53-0900f6f71336, "
-            "/Users/me/proj/scripts/session_hook.py:42, 127.0.0.1:8080, 103/103, https://github.com/a/b, "
-            ".claude/settings.local.json, CLAUDE_CODE_ENTRYPOINT")
-    assert redact(text, s) == (text, 0)
-    assert redact("kim@x.com", None) == ("kim@x.com", 0)  # 보안 모드가 아니면 비밀값만 가린다
-
-
-def test_secure_mode_masks_turn_log_and_checkpoint():
-    root = _project()
-    _secure(root, ["ACME"])
-    _stop(root, 47000, prompt="ACME 담당자 kim@acme.io 에게 보낼 문서")
-    (root / ".leneu-session" / ".pending-checkpoint.md").write_text("### 사실\nACME 계약 010-1111-2222\n")
-    _stop(root, 47000)
-    text = _log_text(root)
-    assert "ACME" not in text and "kim@acme.io" not in text and "010-1111-2222" not in text
-    assert "[지정어-1]" in text and "**보안:**" in text
-
-
-def test_secure_mode_write_masks_input_and_asks_on_confidential_marker():
-    root = _project()
-    _secure(root, ["ACME"])
-    path = str(root / ".leneu-session" / ".pending-checkpoint.md")
-    data = {"cwd": str(root), "tool_name": "Write", "tool_input": {"file_path": path, "content": "ACME 일정"}}
-    out = _capture(on_pre_tool_use, data)["hookSpecificOutput"]
-    assert out["permissionDecision"] == "allow"
-    assert out["updatedInput"] == {"file_path": path, "content": "[지정어-1] 일정"}
-    data["tool_input"]["content"] = "대외비 자료 요약"
-    out = _capture(on_pre_tool_use, data)["hookSpecificOutput"]
-    assert out["permissionDecision"] == "ask" and "대외비" in out["permissionDecisionReason"]
-
-
-def test_normal_mode_write_is_allowed_unchanged():
-    root = _project()
-    path = str(root / ".leneu-session" / ".pending-checkpoint.md")
-    out = _capture(on_pre_tool_use, {"cwd": str(root), "tool_name": "Write",
-                                     "tool_input": {"file_path": path, "content": "대외비 kim@x.io"}})
-    assert out["hookSpecificOutput"]["permissionDecision"] == "allow" and "updatedInput" not in out["hookSpecificOutput"]
-
-
-def test_secure_checkpoint_reason_says_point_dont_copy():
-    root = _project()
-    assert "보안 모드" not in checkpoint_reason(root, True)
-    _secure(root)
-    r = checkpoint_reason(root, True)
-    assert "보안 모드" in r and len(r) < 800
-
-
-def test_secure_mode_tells_writer_masking_is_automatic():
-    root = _project()
-    assert "다시 고치지" not in cli_handoff_path(str(root), NOW)
-    _secure(root, ["ACME"])
-    assert "다시 고치지" in cli_handoff_path(str(root), NOW) and "다시 고치지" in checkpoint_reason(root, False)
-
-
-def test_cli_secure_toggles_and_manages_terms():
-    root = _project()
-    assert "켰습니다" in cli_secure(str(root), "")
-    assert load_secure(root) == {"enabled": True, "terms": []}
-    cli_secure(str(root), "add ACME, 프로젝트 블루")
-    cli_secure(str(root), "add 홍길동")
-    assert load_secure(root)["terms"] == ["ACME", "프로젝트 블루", "홍길동"]
-    cli_secure(str(root), "remove 프로젝트 블루")
-    assert "ACME" in cli_secure(str(root), "list") and load_secure(root)["terms"] == ["ACME", "홍길동"]
-    assert "껐습니다" in cli_secure(str(root), "off") and load_secure(root) is None
-    assert load_secure(root, any_state=True)["terms"] == ["ACME", "홍길동"]  # 꺼도 목록은 남는다
-    d = Path(tempfile.mkdtemp()).resolve()
-    assert "/leneu-session:leneu-init" in cli_secure(str(d), "")
-
-
-def test_session_start_reminds_secure_mode():
-    root = _project()
-    _secure(root, ["A", "B"])
-    out = _capture(on_session_start, {"cwd": str(root), "source": "startup"})
-    assert "보안 모드" in out["systemMessage"] and "2" in out["systemMessage"]
-
-
-def test_ensure_worktree_copies_secure_settings():
-    main, wt = _worktree()
-    (main / ".leneu-session" / "secure.json").write_text('{"enabled": true, "terms": ["X"]}')
-    ensure_worktree(str(wt))
-    assert load_secure(wt) == {"enabled": True, "terms": ["X"]}
-
-
 # ---- 같은 폴더의 동시 세션
 
 def _two_terminals(root):
@@ -3711,7 +3497,7 @@ def test_commands_act_on_the_project_the_chat_started_in():
     run = lambda *a, project=start: subprocess.run([sys.executable, __file__, "--project", str(project), *a], cwd=start / "sub",
                                                    capture_output=True, text=True).stdout
     assert str(start / DIR) in run("--init") and (start / DIR).is_dir() and not (start / "sub" / DIR).exists()
-    assert str(start / DIR) in run("--handoff-path") and "켰습니다" in run("--secure", "on") and "껐습니다" in run("--stop")
+    assert str(start / DIR) in run("--handoff-path") and "껐습니다" in run("--stop")
     assert (start / DIR / "disabled").exists()
     shutil.rmtree(start / DIR)
     assert str(start / "sub" / DIR) in run("--init", project="")  # 값이 비면(예전 Claude Code) 예전처럼 cwd
@@ -3863,12 +3649,11 @@ def test_owner_words_stay_within_2000_and_yield_to_the_checkpoint():
     assert "지시059번" in c and "지시045번" not in c
 
 
-def test_owner_words_are_masked_in_secure_mode():
+def test_owner_words_hide_secrets():
     root = _project()
-    _secure(root, ["블루프로젝트"])  # 켜기 전에 쓴 로그에는 원문이 남아 있다
-    _write_log(root, "2026-11-09", _said("13:00", "블루프로젝트는 a@b.com 말고 내부에만 알려") + CKPT)
+    _write_log(root, "2026-11-09", _said("13:00", "키는 sk-ant-abc123def456ghi 로 바꿔") + CKPT)
     c = build_context(root, "clear", NOW, ["s"])
-    assert "[지정어-1]" in c and "[이메일]" in c and "블루프로젝트" not in c and "a@b.com" not in c
+    assert "키는 [비밀값 가림] 로 바꿔" in c and "sk-ant" not in c
 
 
 def test_compact_brings_only_this_chats_words():
@@ -3938,7 +3723,5 @@ if __name__ == "__main__":
         print(cli_handoff_path(cli_dir(), datetime.now(), os.environ.get("CLAUDE_CODE_SESSION_ID")))
     elif "--brief-path" in sys.argv:
         print(cli_brief_path(cli_dir()))
-    elif "--secure" in sys.argv:
-        print(cli_secure(cli_dir(), " ".join(sys.argv[sys.argv.index("--secure") + 1:])))
     else:
         main()

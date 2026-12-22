@@ -15,7 +15,7 @@ Long tasks outlive a single context window. Waiting for auto-compact means summa
 | Injected after `/clear` (estimated tokens) | Median about 6,200, maximum about 8,200. **More than 0.5.4** (about 5,600 / 7,100) |
 | What one checkpoint adds to the context | Median 2,652 tokens, maximum 5,673 (127 checkpoints from before 0.6.0) |
 | 0.5.4 → 0.6.0 after `/clear` (Haiku, 5–6 runs per condition) | Broke a "don't touch" instruction 11/11 → **0/10**, answered about old commands and decisions correctly 13/22 → **20/20**, made an unapproved doc edit 5/5 → **0/5** |
-| Self-test | 204/204 passed |
+| Self-test | 194/194 passed |
 
 Measured on 2026-12-22 on an M1 Max with macOS 27.2.1 and Claude Code 2.1.354. The comparison has few runs, in situations written by the author. Methods and limits are in [docs/measurements.md](docs/measurements.md).
 
@@ -27,7 +27,7 @@ Measured on 2026-12-22 on an M1 Max with macOS 27.2.1 and Claude Code 2.1.354. T
 .                                  any short input, and work continues
 ```
 
-> **Status: 0.8.0, early.** The hooks, checkpoints and resume logic are covered by a self-test. The full interactive flow (checkpoint, `/clear`, `.`, `/compact`, interrupt) has been run in a real session in the default permission mode. For 0.6.0, resuming after `/clear` was compared a few times each with a small model. It hasn't been tested in auto mode or over a long real-world trial. Please report anything odd.
+> **Status: 1.0.0, early.** The hooks, checkpoints and resume logic are covered by a self-test. The full interactive flow (checkpoint, `/clear`, `.`, `/compact`, interrupt) has been run in a real session in the default permission mode. For 0.6.0, resuming after `/clear` was compared a few times each with a small model. It hasn't been tested in auto mode or over a long real-world trial. Please report anything odd.
 
 ## Contents
 
@@ -157,7 +157,6 @@ Turned on in an Orca bot folder (`~/.orca/bots/<bot>`), it runs in bot mode: onl
 | `/leneu-session:leneu-stop` | Turns it off. Records are kept. |
 | `/leneu-session:leneu-handoff [focus]` | Writes a handoff now and gives you a prompt to paste. |
 | `/leneu-session:leneu-brief [--test]` | Writes a document explaining the whole project to an outside reader. |
-| `/leneu-session:leneu-secure [on\|off\|add\|remove\|list]` | Masks personal data, internal addresses and words you choose in the records. |
 
 ### `/leneu-session:leneu-handoff`: a manual handoff
 
@@ -178,33 +177,6 @@ Checkpoints are automatic, so you only need this when you want a record right no
 - **It uses your history.** Decisions and dead ends come from the logs and handoffs, then get checked against the repository. A decision that has since been reversed is recorded as "it used to be this, now it's that".
 - **It updates in place.** Later runs read only what changed since the recorded commit. Architecture decisions and pitfalls are always carried forward, because they can't be recovered from the repository.
 - **`--test` checks for gaps.** A subagent reads only the brief, tries to answer how to run the project and where to start, and any gaps get filled in. This costs extra tokens, so it's off by default.
-
-### `/leneu-session:leneu-secure`: working with sensitive material
-
-Turn this on while working on confidential or shareable material, such as internal documents. Recording continues, but values are masked before they're written to logs, checkpoints and handoffs:
-
-| Masked | Becomes |
-|---|---|
-| Email addresses | `[이메일]` |
-| Phone numbers (Korean formats) | `[전화번호]` |
-| Resident registration, card and account numbers | `[주민번호]`, `[카드번호]`, `[계좌번호]` |
-| Private IPs, and hosts ending in `.internal`, `.corp`, `.local`, `.intra` or `.lan` | `[내부IP]`, `[내부주소]` |
-| Long mixed-case tokens | `[토큰]` |
-| Words you add: company, client, project or people names | `[지정어-1]`, `[지정어-2]`, … |
-
-```
-/leneu-session:leneu-secure                         turn it on
-/leneu-session:leneu-secure add ACME, Project Blue  add words, separated by commas
-/leneu-session:leneu-secure remove ACME
-/leneu-session:leneu-secure list
-/leneu-session:leneu-secure off                     turn it off; the word list is kept
-```
-
-- **Checkpoints point instead of copying.** Claude is asked to reference confidential documents by path and section rather than quote them, and to name people and companies by role.
-- **It asks when unsure.** If a checkpoint or handoff contains a confidentiality marker such as `대외비`, `기밀`, `confidential` or `NDA`, you get a permission prompt before it's saved, showing how many values were masked.
-- **A reminder appears at every session start** while it's on.
-
-Patterns can't recognise confidential content written in plain prose, which is what the word list is for. Claude Code's own transcripts in `~/.claude/projects/` still hold the full conversation. This mode only covers the records this plugin writes.
 
 ## Configuration
 
@@ -243,7 +215,6 @@ Nothing until you run a command that needs it.
 ├── handoffs/handoff-*.md   # from /leneu-session:leneu-handoff, named with the session (see keep_handoffs)
 ├── project-brief.md        # from /leneu-session:leneu-brief, updated in place
 ├── config.json             # optional
-├── secure.json             # /leneu-session:leneu-secure state and word list
 ├── hook-errors.log         # hook failures, reported at next session start
 ├── hook-errors.old.log     # failures already reported
 ├── disabled                # present while /leneu-session:leneu-stop is in effect
@@ -277,7 +248,7 @@ One Python script, six hooks.
 |---|---|---|
 | `Stop` | Each turn ends | Logs new turns, moves a finished checkpoint into the log, and asks for a new checkpoint when one is due and no background subagent is running |
 | `SessionStart` | A session starts | Recovers a checkpoint left behind by an interrupted session, prunes old logs if configured, injects the context from the table above, reports hook errors, and enables new git worktrees |
-| `PreToolUse` (`Write`) | Before a file write | Auto-approves only the plugin's own checkpoint and handoff files. In secure mode, masks their content first and asks when it finds a confidentiality marker |
+| `PreToolUse` (`Write`) | Before a file write | Auto-approves only the plugin's own checkpoint and handoff files |
 | `PreCompact` | Before compaction | Measures the context size and idle time. The summary itself is left to Claude Code |
 | `PostCompact` | After compaction finishes | Logs those numbers and where the uncompacted transcript lives. A compaction that failed or was cancelled is not logged |
 | `SessionEnd` | A session ends, including `/clear` | Logs a turn you interrupted with Esc, which `Stop` never saw |
@@ -307,7 +278,7 @@ Some design decisions worth knowing:
 - **Stays local.** The plugin sends nothing anywhere itself. The restored record does enter your Claude conversation as context.
 - **Excluded from git.** The folder contains its own `.gitignore`. Logs can quote your prompts and results, so keep it that way unless you mean to share them.
 - **Narrow auto-approval.** Only `.pending-checkpoint-<session>.md` files directly in the folder and direct `handoff-*.md` children of `handoffs/` are approved, and paths are resolved first so symlinks can't point elsewhere. Your own deny and ask rules still apply.
-- **Limited secret masking.** Records always mask common formats: `sk-…`, `ghp_…`, `github_pat_…`, `AKIA…`, `Bearer …` and `xoxb-`/`xoxp-…`. A password pasted without a recognizable format is not masked. For personal data and confidential material, use `/leneu-session:leneu-secure`.
+- **Limited secret masking.** Records always mask common formats: `sk-…`, `ghp_…`, `github_pat_…`, `AKIA…`, `Bearer …` and `xoxb-`/`xoxp-…`. A password pasted without a recognizable format is not masked. Personal data and confidential text are not masked.
 - **A committed `.leneu-session/` turns the plugin on.** The folder's presence is the switch, so a repository that commits it activates the plugin and has its contents injected, much like a `CLAUDE.md`.
 - **Your settings are untouched.** Hooks ship inside the plugin, and `settings.json` isn't changed.
 
