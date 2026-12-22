@@ -6,11 +6,11 @@ allowed-tools: Bash, Read, Write, Glob, Grep, Agent
 
 브리프 경로 (하위 폴더에서 실행해도 프로젝트 루트를 가리킨다. 경로 대신 안내문이 나왔으면 그 안내문만 전하고 멈춘다):
 
-!`python3 "${CLAUDE_PLUGIN_ROOT}/scripts/session_hook.py" --brief-path`
+!`python3 "${CLAUDE_PLUGIN_ROOT}/scripts/session_hook.py" --project "${CLAUDE_PROJECT_DIR}" --brief-path`
 
 이 프로젝트가 **무엇이고 어떻게 생겼는지**를 파일 하나로 정리한다. 받는 쪽은 다른 프로젝트에서 일하는 에이전트다. 이 저장소를 열어본 적도, 이 대화를 본 적도 없다.
 
-`/leneu-handoff` 와 혼동하지 않는다. 그건 *하던 작업*을 다음 세션에 넘기는 문서고, 이건 *프로젝트 자체*를 밖으로 설명하는 문서다. 진행 중인 작업은 여기서 맨 마지막 한 절이다.
+`/leneu-session:leneu-handoff` 와 혼동하지 않는다. 그건 *하던 작업*을 다음 세션에 넘기는 문서고, 이건 *프로젝트 자체*를 밖으로 설명하는 문서다. 진행 중인 작업은 여기서 맨 마지막 한 절이다.
 
 **혼자 완결돼야 한다.** `README 참고` 같은 포인터는 받는 쪽에서 열 수 없는 주소다. `README.md`, `CLAUDE.md`, `AGENTS.md` 는 재료로 읽되 내용은 이 파일에 추려 담는다.
 

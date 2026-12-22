@@ -6,7 +6,7 @@ allowed-tools: Bash, Read, Write, Glob, Grep, AskUserQuestion
 
 인계 문서 경로 (첫 줄이 경로다. 시각을 직접 짐작하지 않는다):
 
-!`python3 "${CLAUDE_PLUGIN_ROOT}/scripts/session_hook.py" --handoff-path`
+!`python3 "${CLAUDE_PLUGIN_ROOT}/scripts/session_hook.py" --project "${CLAUDE_PROJECT_DIR}" --handoff-path`
 
 경로 대신 안내문이 나왔으면 그 안내문만 전하고 멈춘다. "보안 모드:" 줄이 있으면 그대로 따른다.
 
