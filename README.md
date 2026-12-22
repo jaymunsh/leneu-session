@@ -15,7 +15,7 @@ Long tasks outlive a single context window. Waiting for auto-compact means summa
 | Injected after `/clear` (estimated tokens) | Median about 6,200, maximum about 8,200. **More than 0.5.4** (about 5,600 / 7,100) |
 | What one checkpoint adds to the context | Median 2,652 tokens, maximum 5,673 (127 checkpoints from before 0.6.0) |
 | 0.5.4 → 0.6.0 after `/clear` (Haiku, 5–6 runs per condition) | Broke a "don't touch" instruction 11/11 → **0/10**, answered about old commands and decisions correctly 13/22 → **20/20**, made an unapproved doc edit 5/5 → **0/5** |
-| Self-test | 184/184 passed |
+| Self-test | 188/188 passed |
 
 Measured on 2026-12-22 on an M1 Max with macOS 27.2.1 and Claude Code 2.1.354. The comparison has few runs, in situations written by the author. Methods and limits are in [docs/measurements.md](docs/measurements.md).
 
@@ -27,7 +27,7 @@ Measured on 2026-12-22 on an M1 Max with macOS 27.2.1 and Claude Code 2.1.354. T
 .                                  any short input, and work continues
 ```
 
-> **Status: 0.6.0, early.** The hooks, checkpoints and resume logic are covered by a self-test. The full interactive flow (checkpoint, `/clear`, `.`, `/compact`, interrupt) has been run in a real session in the default permission mode. For 0.6.0, resuming after `/clear` was compared a few times each with a small model. It hasn't been tested in auto mode or over a long real-world trial. Please report anything odd.
+> **Status: 0.7.0, early.** The hooks, checkpoints and resume logic are covered by a self-test. The full interactive flow (checkpoint, `/clear`, `.`, `/compact`, interrupt) has been run in a real session in the default permission mode. For 0.6.0, resuming after `/clear` was compared a few times each with a small model. It hasn't been tested in auto mode or over a long real-world trial. Please report anything odd.
 
 ## Contents
 
@@ -145,7 +145,7 @@ No command is needed. The bundled skill handles these:
 
 ### Using it with an Orca bot
 
-Turned on in an Orca bot folder (`~/.orca/bots/<bot>`), it runs in bot mode: only the Home Chat is recorded, and you say "start fresh" instead of typing `/clear`. It's experimental; see [docs/orca-bot.md](docs/orca-bot.md).
+Turned on in an Orca bot folder (`~/.orca/bots/<bot>`), it runs in bot mode: only the Home Chat is recorded. There, type `/clear` and send `.`, or say "start fresh", and it carries on. It's experimental; see [docs/orca-bot.md](docs/orca-bot.md).
 
 ## Commands
 

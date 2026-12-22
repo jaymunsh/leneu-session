@@ -466,8 +466,8 @@ CHECKPOINT_SECTIONS = (
 def checkpoint_reason(root, recommend_clear, session=None, bot=False):
     """화면에 그대로 보이므로 짧게 쓴다."""
     answer = "체크포인트 저장"
-    if recommend_clear:  # 봇 채팅에는 /clear를 칠 사람이 없다
-        answer += " · 새 대화 시작 추천" + ("" if bot else " (/clear)")
+    if recommend_clear:
+        answer += " · 새 대화 시작 추천 (/clear)"
     lines = [
         f"leneu-session 체크포인트 시점입니다. 다른 작업 없이 {pending_path(root, session)} 하나만 Write로 쓰고 "
         f"'{answer}'라고만 답하세요.",
@@ -545,12 +545,12 @@ def _bot_home(root, data):
     if title is None:
         return bool(sid and state.get(sid, {}).get("home"))
     home = title == ORCA_HOME
-    if sid and bool(state.get(sid, {}).get("home")) != home:
+    sess, chat = state.get(sid, {}), os.environ.get("ORCA_AGENT_SESSION_ID")
+    if sid and (bool(sess.get("home")) != home or home and chat and sess.get("orca") != chat):
+        sess = {k: v for k, v in sess.items() if k not in ("home", "orca")}
         if home:
-            state.setdefault(sid, {})["home"] = True
-        else:
-            state[sid].pop("home")
-        save_state(root, {sid: state[sid]})
+            sess.update({"home": True, **({"orca": chat} if chat else {})})  # /clear 뒤에도 같은 Orca id로 이 세션을 찾는다
+        save_state(root, {sid: sess})
     return home
 
 
@@ -897,7 +897,7 @@ def build_context(root, source, now, session=None, unsure=False):
         )
     elif source == "new-chat":
         guidance = (
-            "leneu-session: 오너의 요청으로 새 홈 채팅을 열었습니다. 아래는 직전 홈 채팅의 마지막 기록과 그 뒤의 턴입니다. "
+            "leneu-session: 오너의 요청으로 홈 채팅을 새로 시작했습니다. 아래는 직전 홈 채팅의 마지막 기록과 그 뒤의 턴입니다. "
             "확인 질문이나 브리핑 없이 다음 액션부터 바로 이어서 진행하세요. 오너가 다른 일을 새로 요청하면 그것을 따르세요. "
             f"전체 기록: {path}"
         )
@@ -980,17 +980,23 @@ def note_new_chat(root, data):
 
 
 def bot_context(root, data, now):
-    """Orca 봇은 홈 채팅이 new-chat으로 새로 열렸을 때와 홈 채팅이 압축됐을 때만 기록을 넣는다.
-    그 밖의 시작(스레드, 자동화, 앱 재시작)은 홈 채팅인지 알 수 없어 아무것도 넣지 않는다."""
+    """Orca 봇은 홈 채팅이 /clear나 new-chat으로 새로 시작했을 때와 압축됐을 때만 기록을 넣는다.
+    그 밖의 시작(스레드, 자동화, 다른 새 채팅)에는 아무것도 넣지 않는다.
+    Orca의 /clear는 Claude Code에 오지 않는다. Orca가 프로세스를 끝내고(SessionEnd reason=other) 다음 메시지에서
+    같은 Orca id, 새 session_id로 다시 띄워 source가 startup이다 (2026-12-22, Orca 1.4.316 확인). 그래서 .cleared 대신 Orca id로 잇는다."""
     source, sid = data.get("source"), data.get("session_id")
     state = load_state(root)
     if source == "compact":
         return compact_context(root, data, now) if state.get(sid, {}).get("home") else None
-    marker = root / DIR / NEW_CHAT
-    if source != "startup" or not marker.exists():
+    if source != "startup":
         return None
-    if time.time() - marker.stat().st_mtime > NEW_CHAT_WINDOW:  # 하루 넘게 안 열렸으면 new-chat이 실패한 것이다
+    marker = root / DIR / NEW_CHAT
+    if marker.exists() and time.time() - marker.stat().st_mtime > NEW_CHAT_WINDOW:  # 하루 넘게 안 열렸으면 new-chat이 실패한 것이다
         marker.unlink()
+    chat = os.environ.get("ORCA_AGENT_SESSION_ID")
+    cleared = next((s for s, sess in reversed(list(state.items()))
+                    if chat and s != sid and sess.get("home") and sess.get("orca") == chat), None)
+    if not cleared and not marker.exists():
         return None
     # 홈 채팅인지 확인하지 못하면 넣지 않는다. 스레드가 홈의 작업을 이어받아 Slack에 올리는 것보다 이어받지 못하는 쪽이 낫다.
     # 표식은 남겨 뒤이어 열리는 진짜 홈 채팅이 가져가게 한다
@@ -1000,10 +1006,13 @@ def bot_context(root, data, now):
     try:
         closed = marker.read_text().strip()
         marker.unlink()
-    except FileNotFoundError:  # 같은 순간 시작한 다른 대화가 먼저 가져갔다
+    except FileNotFoundError:  # 표식 없이 /clear했거나, 같은 순간 시작한 다른 대화가 먼저 가져갔다
+        closed = None
+    closed = cleared or closed
+    if not closed:
         return None
     if sid:
-        state.setdefault(sid, {}).update({"from": closed, "home": True})
+        state.setdefault(sid, {}).update({"from": closed, "home": True, **({"orca": chat} if chat else {})})
         save_state(root, {sid: state[sid]})
     return build_context(root, "new-chat", now, _lineage(root, closed, state))
 
@@ -1240,7 +1249,7 @@ def cli_brief_path(cwd):
 
 
 BOT_INIT_NOTE = ("Orca 봇 폴더라 봇 모드로 동작합니다. 홈 채팅만 기록하고, 스레드·자동화 대화는 건드리지 않습니다. "
-                 "컨텍스트가 커지면 봇이 안내하니 '새로 시작해줘'라고 말하면 새 홈 채팅에서 이어집니다.")
+                 "컨텍스트가 커지면 봇이 안내하니, 홈 채팅에서 /clear를 친 뒤 '.'만 보내거나 '새로 시작해줘'라고 말하면 이어집니다.")
 
 
 def cli_init(cwd):
@@ -2849,7 +2858,7 @@ def test_bot_home_chat_checkpoints_and_asks_owner_to_start_fresh():
         _titled(root, "home1", ORCA_HOME)
         _stop(root, 250000, sid="home1", prompt="홈요청")
         ctx = _stop(root, 350000, sid="home1")["hookSpecificOutput"]["additionalContext"]
-        assert "pending-checkpoint-home1" in ctx and "새로 시작해줘" in ctx and "/clear" not in ctx
+        assert "pending-checkpoint-home1" in ctx and "새 대화 시작 추천 (/clear)" in ctx and "new-chat은 직접 실행하지 말고" in ctx
         assert "홈요청" in _log_text(root)
     _bot(run)
 
@@ -2870,19 +2879,24 @@ def test_bot_thread_and_automation_are_left_alone():
     _bot(run)
 
 
-def _start(root, sid, home):
-    """봇 폴더에서 Orca가 sid 대화를 시작한다. 가짜 orca CLI는 home을 홈 채팅 id로 알려 준다."""
+def _start(root, sid, home, chat=None, **data):
+    """봇 폴더에서 Orca가 sid 대화를 시작한다. 가짜 orca CLI는 home을 홈 채팅 id로 알려 준다. chat은 이 대화의 Orca id다."""
     (root / "bot.json").write_text(json.dumps({"id": "b"}))
     (root / "chats.json").write_text(json.dumps({"ok": True, "result": {"chats": [{"id": home, "home": True},
                                                                                {"id": "slack-old", "home": False}]}}))
     cli = root / "fake-orca"
     cli.write_text(f"#!/bin/sh\ncat '{root / 'chats.json'}'\n")
     cli.chmod(0o755)
-    old = {k: os.environ.get(k) for k in ("ORCA_CLI_COMMAND", "ORCA_AGENT_SESSION_ID")}
-    os.environ.update(ORCA_CLI_COMMAND=str(cli), ORCA_AGENT_SESSION_ID=sid)
+    return _with_env({"ORCA_CLI_COMMAND": str(cli), "ORCA_AGENT_SESSION_ID": chat or sid}, lambda: _capture(
+        on_session_start, {"cwd": str(root), "source": "startup", "session_id": sid,
+                           "transcript_path": str(root / f"t-{sid}.jsonl"), **data}))
+
+
+def _with_env(env, fn):
+    old = {k: os.environ.get(k) for k in env}
+    os.environ.update(env)
     try:
-        return _capture(on_session_start, {"cwd": str(root), "source": "startup", "session_id": sid,
-                                           "transcript_path": str(root / f"t-{sid}.jsonl")})
+        return fn()
     finally:
         for k, v in old.items():
             os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
@@ -2904,8 +2918,75 @@ def test_bot_new_chat_resumes_home_without_asking():
         out = _start(root, "home2", home="home2")
         ctx = out["hookSpecificOutput"]["additionalContext"]
         assert "홈다음표식" in ctx and "바로 이어서" in ctx and "물어" not in ctx and "다른 터미널" not in ctx
-        assert load_state(root)["home2"] == {"from": "home1", "home": True}
+        assert load_state(root)["home2"] == {"from": "home1", "home": True, "orca": "home2"}
         assert _start(root, "home3", home="home3") is None  # 표식은 한 번만 쓴다
+    _bot(run)
+
+
+def _home_before_clear(root, sid="home1", chat="orca-home", text="홈다음표식"):
+    """홈 채팅이 체크포인트와 그 뒤의 턴을 남기고 /clear된다. Orca는 SessionEnd를 reason=other로 끝낸다."""
+    def run():
+        _titled(root, sid, ORCA_HOME)
+        (root / ".leneu-session" / f".pending-checkpoint-{sid[:8]}.md").write_text(f"### 다음 액션\n{text}\n")
+        _stop(root, 47000, sid=sid, prompt="앞요청")
+        _stop(root, 48000, sid=sid, prompt=f"{text}뒤의턴")
+        _capture(on_session_end, {"cwd": str(root), "session_id": sid, "reason": "other",
+                                  "transcript_path": str(root / f"t-{sid}.jsonl")})
+    _with_env({"ORCA_AGENT_SESSION_ID": chat}, run)
+
+
+def test_bot_home_clear_resumes_without_asking():
+    def run(root):
+        _home_before_clear(root)
+        assert not (root / ".leneu-session" / ".cleared").exists()
+        # 이름이 오지 않아 Orca에 묻는 경우
+        ctx = _start(root, "home2", home="orca-home", chat="orca-home")["hookSpecificOutput"]["additionalContext"]
+        assert "홈다음표식" in ctx and "홈다음표식뒤의턴" in ctx and "바로 이어서" in ctx and "물어" not in ctx
+        assert load_state(root)["home2"] == {"from": "home1", "home": True, "orca": "orca-home"}
+        # 다시 /clear: 방금 닫힌 세션부터 거슬러 잇는다. 이번에는 이름이 온다
+        _home_before_clear(root, "home2", text="둘째표식")
+        ctx = _start(root, "home3", home="?", chat="orca-home", session_title=ORCA_HOME)["hookSpecificOutput"]["additionalContext"]
+        assert "둘째표식" in ctx and "둘째표식뒤의턴" in ctx and load_state(root)["home3"]["from"] == "home2"
+    _bot(run)
+
+
+def test_bot_clear_outside_home_injects_nothing():
+    def run(root):
+        _home_before_clear(root)
+        # 스레드의 /clear, 같은 순간에 시작한 스레드: Orca id가 홈과 다르다
+        assert _start(root, "slack2", home="orca-home", chat="orca-slack") is None
+        assert _start(root, "slack3", home="orca-home", chat="orca-slack", session_title="배포 스레드") is None
+        # 다른 새 홈 채팅: /clear도 new-chat도 아니다
+        assert _start(root, "home9", home="orca-new", chat="orca-new", session_title=ORCA_HOME) is None
+        # 이어서 열린 같은 대화(resume)에는 이미 내용이 있다
+        assert _start(root, "home1", home="orca-home", chat="orca-home", source="resume") is None
+        assert set(load_state(root)) == {"home1"}
+    _bot(run)
+
+
+def test_bot_clear_injects_nothing_when_home_is_not_confirmed():
+    def run(root):
+        _home_before_clear(root)
+        assert _start(root, "x", home="orca-new", chat="orca-home") is None  # 새 홈 채팅에 자리를 내준 예전 홈
+        assert _start(root, "x", home="orca-home", chat="orca-home", session_title="배포 스레드") is None  # 이름이 바뀌었다
+        (root / "chats.json").write_text("")
+        broken = {"ORCA_CLI_COMMAND": str(root / "없는-orca"), "ORCA_AGENT_SESSION_ID": "orca-home"}
+        assert _with_env(broken, lambda: _capture(on_session_start, {"cwd": str(root), "source": "startup", "session_id": "x"})) is None
+        assert set(load_state(root)) == {"home1"}
+        # 홈이 아니게 된 채팅은 Orca id도 잊는다
+        _titled(root, "home1", "배포 스레드")
+        _with_env({"ORCA_AGENT_SESSION_ID": "orca-home"}, lambda: _stop(root, 49000, sid="home1"))
+        assert not {"home", "orca"} & set(load_state(root)["home1"])
+    _bot(run)
+
+
+def test_bot_clear_after_failed_new_chat_uses_the_newest_session_once():
+    def run(root):
+        _home_before_clear(root)
+        marker = root / ".leneu-session" / NEW_CHAT
+        marker.write_text("home0")  # new-chat이 실패해 남은 표식
+        ctx = _start(root, "home2", home="orca-home", chat="orca-home")["hookSpecificOutput"]["additionalContext"]
+        assert "홈다음표식" in ctx and load_state(root)["home2"]["from"] == "home1" and not marker.exists()
     _bot(run)
 
 
@@ -3256,7 +3337,7 @@ def test_recommendation_is_one_short_line():
     root = _project()
     assert "'체크포인트 저장 · 새 대화 시작 추천 (/clear)'" in checkpoint_reason(root, True)
     bot = checkpoint_reason(root, True, bot=True)
-    assert "'체크포인트 저장 · 새 대화 시작 추천'" in bot and "/clear" not in bot
+    assert "'체크포인트 저장 · 새 대화 시작 추천 (/clear)'" in bot
     assert "직접 실행하지" in bot and "새로 시작해줘" in bot
     for r in (checkpoint_reason(root, True), bot):
         assert "컨텍스트가 커졌습니다" not in r and "붙이세요" not in r
