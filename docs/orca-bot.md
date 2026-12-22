@@ -26,6 +26,7 @@ Turned on in a bot folder (`~/.orca/bots/<bot>`), it runs in bot mode with no ex
 | Restore after compaction | Yes | Yes | No |
 
 - **Only the Home Chat is recorded.** A chat woken by a Slack, GitHub or Linear thread or by an automation posts its last reply outside as is. So that chat gets no logging, no checkpoint requests and no notices.
+- **Only your words are logged as the request.** Orca puts its own text in front of your message, and that part is stripped. Mail from other agents is logged but never restored as something you said.
 - **Say "start fresh" instead of `/clear`.** Nobody types `/clear` in a bot chat. When you ask, the bot runs `orca bot new-chat`. The new Home Chat starts when you send your next message, even just `.`, and it gets the latest checkpoint and carries on without asking first. After 24 hours it no longer picks up the work.
 - A Home Chat opened any other way, such as by an Orca restart, receives nothing.
 

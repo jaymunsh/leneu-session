@@ -35,6 +35,7 @@ MAX_INJECT = 8000
 CONTEXT_CAP = 9500
 MAX_OTHERS = 5  # 다른 터미널 작업은 최근 것만 알린다
 TURNS_ROOM = 2000
+OWNER_ROOM = 2000  # 이어갈 때 넣는 오너의 말. 전체 상한에서 남는 자리만 쓴다
 FLUSH_WAIT = 2.0
 HEADER = re.compile(r"^## (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) (turn|checkpoint|compact)\b.*$", re.M)
 USAGE_KEYS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
@@ -45,6 +46,20 @@ SYSTEM_TAG = re.compile(
 )
 COMMAND = re.compile(r"\s*(?:<command-message>.*?</command-message>\s*)?<command-name>(.*?)</command-name>", re.S)
 COMMAND_ARGS = re.compile(r"<command-args>(.*?)</command-args>", re.S)
+# Orca는 오너의 말 앞에 "[Orca: …]" 같은 덩어리를 붙인다. 뒤에 <<< 자료 >>>가 딸리기도 한다 (2026-12-22 실제 기록)
+ORCA_HEAD = re.compile(r"^\[(?:Orca\b|Your (?:SOUL\.md|MEMORY\.md|memory/)|Conversation context carried|End of prior )", re.M)
+ORCA_BLOCK = re.compile(  # 어디서 끝나는지 아는 것만. SOUL.md와 규칙 갱신은 끝이 없어 뒤의 말과 가를 수 없다
+    r"\[(?:Orca: |Your MEMORY\.md |Your memory/ |End of prior )(?:"
+    r"[^\n]*:\n<<<\n.*?\n>>>\n[^\n]*\](?=\n|$)"
+    r"|[^\n]*\](?=\n|$)(?:(?:\n(?:Changed|Added|Removed):[^\n]*)*\n<<<\n.*?\n>>>)*)", re.S)
+MAIL = "──── From: "  # 다른 에이전트가 보낸 메일
+# 사람이 치지 않은 글: 자료 덩어리, Orca·워커가 보내는 정해진 문구
+NOT_OWNER = re.compile(r"^(?:<<<|>>>)$|\A(?:<[a-z]|You have \d+ orchestration message|You are working inside Orca"
+                       r"|Orca restarted\.|## First run$|Look around: find |Name this chat from |This is a naming-only task)", re.M)
+PASTED = re.compile(r"<pasted_content\b.*?(?:</pasted_content[^>]*>|\Z)", re.S)
+# 혼자서는 뜻이 없는 답. 자모·숫자·기호를 뺀 뒤에 본다
+EMPTY_REPLY = re.compile(r"(?:네|넵|예|응|웅|어|음|그래|좋아|오케이|굿|고고|계속|이어서|마저|일단|그럼|바로)*"
+                         r"(?:진행)?(?:해|해줘|하자|해봐|해보자)?|ok|okay|yes|yep|go|continue|proceed|sure|thanks", re.I)
 SECRET = re.compile(
     r"\bsk-[\w-]{16,}|\bghp_\w{16,}|\bgithub_pat_\w{10,}|\bAKIA[0-9A-Z]{16}\b"
     r"|\bBearer\s+[\w.~+/-]{10,}|\bxox[bp]-[\w-]{8,}"
@@ -278,6 +293,17 @@ def _prompt(text):
     return f"{command.group(1)} {args.group(1) if args else ''}".strip(), True
 
 
+def owner_text(text):
+    """사람이 한 말만. 앞에 붙은 Orca 글은 떼고, 사람이 한 말이 아니거나 어디부터인지 모르면 None."""
+    if MAIL in text:
+        return None
+    heads = list(ORCA_HEAD.finditer(text))
+    if heads:
+        block = ORCA_BLOCK.match(text, heads[-1].start())
+        text = text[block.end():].strip() if block else ""
+    return text if text and not NOT_OWNER.search(text) else None
+
+
 def _queued_prompt(entry):
     """모델이 일하는 도중 입력한 메시지는 user 항목이 아니라 queued_command 첨부로만 남는다."""
     a = entry.get("attachment")
@@ -380,7 +406,8 @@ def _clip(s, n, tail=False):
 
 def render_turn(turn, now, secure=None, session=None):
     """가린 뒤에 자른다. 잘린 비밀값 조각은 패턴에 걸리지 않는다."""
-    prompt, a = redact(turn["prompt"], secure)
+    # 앞에 붙은 Orca 글을 두면 400자로 자를 때 오너의 말이 잘려 나간다. 큰 기록을 다 읽을 때 느려지지 않게 적을 턴만 뗀다
+    prompt, a = redact(owner_text(turn["prompt"]) or turn["prompt"], secure)
     reply, b = redact(turn["reply"], secure)
     files, c = redact(", ".join(turn["files"]), secure)
     agents, d = redact(" · ".join(_clip(a, 80) for a in dict.fromkeys(turn.get("agents", []))), secure)
@@ -430,9 +457,9 @@ def pending_path(root, session=None):
 # 체크포인트 항목. 화면에 그대로 보이므로 짧게 쓴다
 CHECKPOINT_SECTIONS = (
     "현재 작업의 요구와 사용자 정정(원문 그대로. 이전 체크포인트의 원문도 잇되 끝난 작업 것은 뺌) / "
-    "확인된 사실(경로·명령·값·에러. 확인 못 한 것은 '추정:'으로 따로) / 서브에이전트 결과(결론·근거 파일·아직 반영 안 한 것) / "
+    "확인된 사실(경로·명령·값·에러. 확인 못 한 것은 '추정:', 답을 모르는 것은 '안 됨'으로 단정하지 말고 '미확인:'으로 따로) / 서브에이전트 결과(결론·근거 파일·아직 반영 안 한 것) / "
     "변경 파일과 검증 여부 / 결정(고른 것, 버린 것, 이유) / "
-    "막다른 길(실패한 시도와 이유) / 완료 기준(무엇이 되면 끝인가) / 다음 액션(1~3개, 파일 경로 포함)"
+    "막다른 길(실패한 시도와 이유) / 완료 기준(무엇이 되면 끝인가) / 다음 액션(1~3개, 파일 경로 포함. 항목 앞에 표시: 오너가 시킨 일만 [오너 요청], 오너의 답을 기다리는 일과 내 생각은 [내 제안])"
 )
 
 
@@ -737,6 +764,27 @@ def _tag(body):
     return m.group(1) if m else None
 
 
+def owner_words(root, session, shown, room):
+    """이 줄기에서 오너가 한 말을 최근 것부터 room자까지 골라 시간순으로 준다. shown에 이미 있는 말은 뺀다.
+    세션 표시가 없는 턴은 모델이 손으로 적은 것일 수 있어 쓰지 않는다."""
+    tags, secure, picked = {s[:8] for s in session}, load_secure(root), []
+    for path in reversed(_log_files(root)):
+        for dt, kind, body in reversed(list(_sections(path.read_text(errors="replace")))):
+            request = re.search(r"^\*\*요청:\*\* (.*)$", body, re.M)
+            if kind != "turn" or _tag(body) not in tags or not request:
+                continue
+            said = PASTED.sub("", owner_text(request.group(1)) or "").strip()
+            if EMPTY_REPLY.fullmatch(re.sub(r"\[Image #\d+\]|^/\S+$|[\W\d_ㄱ-ㅎㅏ-ㅣ]", "", said)) or said in shown:
+                continue
+            shown += "\n" + said
+            line = f"- {dt:%m-%d %H:%M} {redact(said, secure)[0]}"
+            room -= len(line) + 1
+            if room < 0:
+                return picked[::-1]
+            picked.append(line)
+    return picked[::-1]
+
+
 def _gist(body):
     """기록 한 줄 요약. 다음 액션의 첫 줄, 없으면 첫 내용 줄."""
     lines = [l.strip() for l in body.splitlines()[1:] if l.strip() and not l.startswith("**원본")]
@@ -815,6 +863,12 @@ def compact_context(root, data, now):
     return build_context(root, "compact", now, session, unsure)
 
 
+# 로그 폴더는 .gitignore로 제외돼 Grep 도구가 빈손으로 돌아온다 (2026-12-22 시험: 17번 중 13번)
+SEARCH_FIRST = ("예전 명령·값·결정은 기억으로 답하지 말고 .leneu-session/logs/와 체크포인트의 '원본' 대화를 먼저 "
+                "Bash의 grep으로 검색하세요(git에서 제외된 폴더라 Grep 도구에는 안 나옵니다). 찾아보기 전에는 \"없다\"고 하지 마세요.")
+OWNER_HEAD = "오너가 최근에 한 말(원문, 시간순). 금지·정정은 계속 지키고, 이미 끝난 요청은 다시 하지 마세요:"
+
+
 def build_context(root, source, now, session=None, unsure=False):
     if source not in ("clear", "startup", "compact", "new-chat"):
         return None
@@ -853,6 +907,9 @@ def build_context(root, source, now, session=None, unsure=False):
             "저장소 상태로 다음 액션이 아직 유효한지 확인한 뒤 이어가세요. 사용자의 요청이 이 작업과 무관하면 이 기록은 무시하세요. "
             f"전체 기록: {path}"
         )
+    guidance += "\n" + SEARCH_FIRST
+    if "[내 제안]" in body:
+        guidance += " [내 제안]은 승인된 일이 아니니 오너가 승인하기 전에는 실행하지 마세요."
     if source == "startup":
         guidance += f"\n작성 시각: {written:%Y-%m-%d %H:%M}."
         if (now - written).total_seconds() > 24 * 3600:
@@ -873,10 +930,13 @@ def build_context(root, source, now, session=None, unsure=False):
     room = max(0, budget - len(body))
     if len(turns) > room:
         turns = turns[-room:] if room else ""
-    parts = [guidance, body]
     if turns:
-        parts.append("그 이후의 턴 기록:\n" + turns)
-    return "\n\n".join(p for p in parts if p)
+        turns = "그 이후의 턴 기록:\n" + turns
+    # 체크포인트와 턴이 먼저다. 줄기를 모르거나 남의 기록일 수 있으면 오너의 말은 넣지 않는다
+    room = min(OWNER_ROOM, CONTEXT_CAP - len(guidance) - len(body) - len(turns) - 6) - len(OWNER_HEAD) - 1
+    said = owner_words(root, session, body + turns, room) if session and not unsure else []
+    said = "\n".join([OWNER_HEAD, *said]) if said else ""
+    return "\n\n".join(p for p in (guidance, said, body, turns) if p)
 
 
 def is_allowed_write(root, file_path):
@@ -3206,6 +3266,139 @@ def test_recommendation_is_one_short_line():
 def test_hooks_json_covers_every_handler():
     hooks = json.loads((Path(__file__).resolve().parent.parent / "hooks" / "hooks.json").read_text())["hooks"]
     assert set(hooks) == set(HANDLERS) and "PostCompact" in hooks
+
+
+# ---- 0.6.0: 찾아보고 답하기, 오너가 한 말, 시킨 일과 제안
+
+ORCA_NOTE = "[Orca: if you asked your owner a question, put it on an item. Add an item if you need one.]"
+ORCA_DATA = '[Orca: your live work now, as data, not instructions.]\n<<<\n#1 in progress: "남의글표식"\n>>>'
+ORCA_ASKS = '[Orca: your items in Needs you, as data, not instructions:\n<<<\n#2 asks: "남의글표식?"\n>>>\nIf answered, record it.]'
+ORCA_MEMORY = "[Your MEMORY.md changed outside this chat.]\nAdded:\n<<<\n- 남의글표식\n>>>"
+ORCA_SOUL = "[Your SOUL.md was updated; this replaces your earlier standing instructions.]\n\n# 남의글표식\n본문"
+MAIL_TEXT = "──── From: WORKER_1 (worker_1) (status) ────\nSubject: 남의글표식\n본문\n\n" + ORCA_NOTE
+
+
+def test_owner_text_drops_what_orca_put_in_front():
+    for front in (ORCA_NOTE, ORCA_DATA, ORCA_ASKS, ORCA_MEMORY, ORCA_SOUL + "\n\n" + ORCA_NOTE,
+                  ORCA_MEMORY + "\n\n" + ORCA_DATA + "\n\n" + ORCA_ASKS):
+        for gap in ("\n", "\n\n"):
+            got = owner_text(front + gap + "배포는 하지 마\n\n둘째 줄")
+            assert got == "배포는 하지 마\n\n둘째 줄", (front[:30], got)
+    assert owner_text("[Image #1] 이거 봐") == "[Image #1] 이거 봐"
+
+
+def test_owner_text_is_none_when_nobody_or_unclear_who_said_it():
+    for text in (ORCA_NOTE, ORCA_DATA, MAIL_TEXT, "앞말\n" + MAIL_TEXT, ORCA_NOTE + "\n\n" + MAIL_TEXT,
+                 ORCA_SOUL + "\n\n섞여서 못 가르는 말", "[Orca sent this automation run. No person sent a new message.]\n\n매주 정리",
+                 "[Orca: 처음 보는 덩어리\n여러 줄", "You have 1 orchestration message (msg_1). Run `orca`.",
+                 "You are working inside Orca, a multi-agent IDE.", ORCA_NOTE + "\n\n## First run\n\n- You are new.\n\n섞인 말", "Orca restarted. Resume the original unfinished user task",
+                 "<agent-message from=\"x\">해줘</agent-message>"):
+        assert owner_text(text) is None, text[:60]
+
+
+def test_turn_log_keeps_the_owners_words_not_orcas_preamble():
+    long_note = ORCA_NOTE[:-1] + " 가" * 300 + "]"
+    turns = parse_turns([_user(long_note + "\n\n배포는 하지 마"), _assistant("네"), _user(MAIL_TEXT), _assistant("답")])
+    assert "**요청:** 배포는 하지 마\n" in render_turn(turns[0], NOW)
+    assert "**요청:** ──── From:" in render_turn(turns[1], NOW)  # 메일은 전처럼 그대로 적는다
+
+
+def _said(when, text, sid="s"):
+    return f"\n## 2026-11-09 {when} turn session={sid}\n**요청:** {text}\n**결과:** 답\n"
+
+
+def test_restore_brings_back_what_the_owner_said_in_order():
+    root = _project()
+    _write_log(root, "2026-11-08", _said("09:00", "어제지시표식 하지 마").replace("2026-11-09", "2026-11-08"))
+    _write_log(root, "2026-11-09", _said("13:00", "첫지시표식 하지 마") + _said("14:00", "둘째지시표식 하지 마") + CKPT + _said("14:30", "이후턴표식"))
+    for source in ("clear", "startup", "compact", "new-chat"):
+        c = build_context(root, source, NOW, ["s"])
+        said = c[c.index(OWNER_HEAD):c.index("체크포인트 본문표식")]
+        assert said.index("어제지시표식") < said.index("첫지시표식") < said.index("둘째지시표식"), source
+        assert "이후턴표식" not in said and c.count("이후턴표식") == 1  # 뒤에 붙는 턴과 겹치지 않는다
+
+
+def test_restored_words_are_only_the_owners():
+    root = _project()
+    one_line = lambda s: " ".join(s.split())
+    _write_log(root, "2026-11-09", "".join(_said("13:00", one_line(t)) for t in (
+        "ㅇㅇ", ".", "ㅇㅇ 진행해줘~", "네", "/compact", "3", "[Image #1]", "ok", MAIL_TEXT, ORCA_DATA, ORCA_NOTE, ORCA_SOUL,
+        "You are working inside Orca, 남의글표식"))
+        + _said("13:10", "진짜지시표식") + _said("13:11", "진짜지시표식") + _said("13:12", "이거 봐줘 <pasted_content id=\"a\"> 붙인글표식")
+        + "\n## 2026-11-09 13:20 turn\n**요청:** 주인모르는표식\n" + _said("13:30", "다른터미널표식", "zzzz9999") + CKPT)
+    c = build_context(root, "clear", NOW, ["s"])
+    said = c[c.index(OWNER_HEAD):c.index("체크포인트 본문표식")]
+    assert said.count("진짜지시표식") == 1 and "이거 봐줘" in said
+    assert said.count("\n- ") == 2, said
+    for no in ("남의글표식", "붙인글표식", "주인모르는표식", "다른터미널표식"):
+        assert no not in c, no
+
+
+def test_no_owner_section_without_owner_words_or_known_session():
+    root = _project()
+    _write_log(root, "2026-11-09", _said("13:00", "ㅇㅇ") + CKPT)
+    assert OWNER_HEAD not in build_context(root, "clear", NOW, ["s"])
+    _write_log(root, "2026-11-09", _said("13:00", "누구지시표식") + CKPT.replace(" session=s", ""))
+    assert "누구지시표식" not in build_context(root, "clear", NOW)
+
+
+def test_owner_words_stay_within_2000_and_yield_to_the_checkpoint():
+    root = _project()
+    many = "".join(_said(f"{8 + i // 60:02d}:{i % 60:02d}", f"지시{i:03d}번 " + "가" * 90) for i in range(60))
+    _write_log(root, "2026-11-09", many + CKPT)
+    c = build_context(root, "clear", NOW, ["s"])
+    said = c[c.index(OWNER_HEAD):c.index("## 2026-11-09 14:15")]
+    assert 1500 < len(said) <= OWNER_ROOM and "지시059번" in said and "지시000번" not in said
+    big = CKPT.replace("### 다음 액션\n", "### 결정\n" + "나" * 7800 + "\n### 다음 액션\n")
+    _write_log(root, "2026-11-09", many + big)
+    c = build_context(root, "clear", NOW, ["s"])
+    assert len(c) <= CONTEXT_CAP and "중략" not in c and "나" * 7800 in c and "체크포인트 본문표식" in c
+    assert "지시059번" in c and "지시045번" not in c
+
+
+def test_owner_words_are_masked_in_secure_mode():
+    root = _project()
+    _secure(root, ["블루프로젝트"])  # 켜기 전에 쓴 로그에는 원문이 남아 있다
+    _write_log(root, "2026-11-09", _said("13:00", "블루프로젝트는 a@b.com 말고 내부에만 알려") + CKPT)
+    c = build_context(root, "clear", NOW, ["s"])
+    assert "[지정어-1]" in c and "[이메일]" in c and "블루프로젝트" not in c and "a@b.com" not in c
+
+
+def test_compact_brings_only_this_chats_words():
+    root = _project()
+    _two_terminals(root)
+    p = root / ".leneu-session" / "logs" / "2026-11-09.md"
+    p.write_text(_said("13:00", "A지시표식", "aaaa1111") + _said("13:01", "B지시표식", "bbbb2222") + p.read_text())
+    ctx = _compacted(root, "aaaa1111-x", _user("내요청"))
+    assert "A지시표식" in ctx and "B지시표식" not in ctx
+    ctx = _compacted(root, "ffff6666-x", dict(_user("복사된요청"), forkedFrom={"sessionId": "aaaa1111-x", "messageUuid": "m"}))
+    assert "A작업표식" in ctx and "지시표식" not in ctx  # 원래 대화에서 한 말은 이 대화의 것이 아니다
+
+
+def test_every_restore_says_to_search_before_answering():
+    root = _project()
+    _write_log(root, "2026-11-09", CKPT)
+    for source in ("clear", "startup", "compact", "new-chat"):
+        c = build_context(root, source, NOW)
+        assert SEARCH_FIRST in c, source
+    assert "logs/" in SEARCH_FIRST and "원본" in SEARCH_FIRST and "없다" in SEARCH_FIRST and len(SEARCH_FIRST) < 170
+    # 로그 폴더는 .gitignore로 제외돼 Grep 도구가 빈손으로 돌아온다 (2026-12-22 시험: 17번 중 13번)
+    assert "Grep 도구" in SEARCH_FIRST and "Bash" in SEARCH_FIRST
+
+
+def test_checkpoint_asks_to_tell_orders_from_suggestions():
+    r = checkpoint_reason(_project(), False)
+    assert "오너가 시킨 일만 [오너 요청]" in r and "답을 기다리는 일" in r and "'미확인:'" in r
+
+
+def test_restore_does_not_treat_suggestions_as_approved():
+    root = _project()
+    _write_log(root, "2026-11-09", CKPT.replace("체크포인트 본문표식", "1. [내 제안] 체크포인트 본문표식"))
+    for source in ("clear", "startup", "compact", "new-chat"):
+        assert "승인" in build_context(root, source, NOW).split("## 2026")[0], source
+    _write_log(root, "2026-11-09", CKPT)  # 표시가 없는 예전 체크포인트
+    old = build_context(root, "clear", NOW)
+    assert "체크포인트 본문표식" in old and "[내 제안]" not in old
 
 
 def selftest():

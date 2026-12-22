@@ -6,6 +6,19 @@ Keep long Claude Code work moving across `/clear`, without writing handoffs by h
 
 Long tasks outlive a single context window. Waiting for auto-compact means summarizing at the moment you have the most to lose, and writing a handoff yourself means remembering to do it. This plugin does the bookkeeping while you work: it records every turn, saves a structured checkpoint at regular intervals, and restores the latest one when you run `/clear`.
 
+**At a glance**
+
+| Measure | Value |
+|---|---|
+| Hook time when a reply ends, 62MB / 568MB transcript | 0.5.3 256ms / 2,291ms → 0.6.0 **66ms / 67ms** (median) |
+| State lost when 6 sessions end at once | 0.5.3 29/90 → 0.6.0 **0/90** |
+| Injected after `/clear` (estimated tokens) | Median about 6,200, maximum about 8,200. **More than 0.5.4** (about 5,600 / 7,100) |
+| What one checkpoint adds to the context | Median 2,652 tokens, maximum 5,673 (127 checkpoints from before 0.6.0) |
+| 0.5.4 → 0.6.0 after `/clear` (Haiku, 5–6 runs per condition) | Broke a "don't touch" instruction 11/11 → **0/10**, answered about old commands and decisions correctly 13/22 → **20/20**, made an unapproved doc edit 5/5 → **0/5** |
+| Self-test | 184/184 passed |
+
+Measured on 2026-12-22 on an M1 Max with macOS 27.2.1 and Claude Code 2.1.354. The comparison has few runs, in situations written by the author. Methods and limits are in [docs/measurements.md](docs/measurements.md).
+
 ```
 /leneu-init                        once per project
   ... work as usual ...            turns and checkpoints are recorded for you
@@ -14,7 +27,7 @@ Long tasks outlive a single context window. Waiting for auto-compact means summa
 .                                  any short input, and work continues
 ```
 
-> **Status: 0.5.4, early.** The hooks, checkpoints and resume logic are covered by a self-test. The full interactive flow (checkpoint, `/clear`, `.`, `/compact`, interrupt) has been run in a real session in the default permission mode, but not yet in auto mode or over a long real-world trial. Please report anything odd.
+> **Status: 0.6.0, early.** The hooks, checkpoints and resume logic are covered by a self-test. The full interactive flow (checkpoint, `/clear`, `.`, `/compact`, interrupt) has been run in a real session in the default permission mode. For 0.6.0, resuming after `/clear` was compared a few times each with a small model. It hasn't been tested in auto mode or over a long real-world trial. Please report anything odd.
 
 ## Contents
 
@@ -93,13 +106,13 @@ claude --plugin-dir ./leneu-session
 Checkpoints list what the next session needs to act, not a story of what happened. Claude writes these sections, skips any that don't apply, and keeps the total under 6,000 characters:
 
 - The current task's requirements and your corrections, **quoted verbatim**
-- Confirmed facts: paths, commands, values, errors
+- Confirmed facts: paths, commands, values, errors. Guesses are marked `추정:` and open questions `미확인:` (unconfirmed)
 - Subagent results: the conclusion, the files it rests on, and what hasn't been applied yet
 - Changed files and whether they were verified
 - Decisions: what was chosen, what was rejected, and why
 - Dead ends: what was tried and why it failed
 - Done criteria: what has to be true for the task to count as finished
-- Next actions: one to three, with file paths
+- Next actions: one to three, with file paths. What you asked for is marked `[오너 요청]` (owner's request); Claude's own ideas and anything waiting for your answer are marked `[내 제안]` (my proposal). A resumed session doesn't carry out a `[내 제안]` without approval
 
 Done criteria keep a resumed session from stopping early or running past the goal. Dead ends matter most. `git log` tells the next session what changed, but only this record tells it which approach was abandoned.
 
@@ -114,6 +127,10 @@ Done criteria keep a resumed session from stopping early or running past the goa
 | `claude -p` | Nothing. Turns are still logged, but no checkpoints are requested |
 
 **Several terminals on one folder.** Each record carries a session tag, and each `/clear` remembers which session it continues. A terminal's `/clear` therefore restores its own latest checkpoint or handoff and its own turns, even when another terminal saved something more recently or the session you just cleared never saved a checkpoint. Worktrees have separate folders and never mix.
+
+**Your own words come along too.** What you said recently in the same chain of sessions is taken verbatim from the logs, up to 2,000 characters in total, in time order. This keeps an instruction like "don't touch this file" even if the checkpoint dropped it. Words already in the later turns or the checkpoint, short replies like "ok", text inserted by Orca and mail from other agents are left out. After compaction, only what you said in this chat is used. The checkpoint and later turns come first, and your words only use the leftover room.
+
+**Claude is told to look before answering about the past.** Every restored text says to search the logs and the original transcript before answering about old commands, values or decisions, instead of relying on memory.
 
 The checkpoint and later turns are capped at 8,000 characters, and the whole injected text, guidance included, stays under 9,500. An oversized checkpoint keeps its beginning and end, because the next actions come last, and gets a note pointing to the full record.
 
@@ -248,7 +265,7 @@ A log looks like this, with its labels in Korean (`요청` request, `결과` res
 1. ...
 ```
 
-Logs split by day and are never rewritten. Each turn keeps up to 400 characters of the request and the last 600 of the result, because conclusions come at the end. The header names the model and reasoning effort of the turn's last reply. A `**위임:**` line lists each subagent's type and short description, not its full prompt. The `**원본:**` line points to the full transcript if you need more.
+Logs split by day and are never rewritten. Each turn keeps up to 400 characters of the request (without the text Orca puts in front of it) and the last 600 of the result, because conclusions come at the end. The header names the model and reasoning effort of the turn's last reply. A `**위임:**` line lists each subagent's type and short description, not its full prompt. The `**원본:**` line points to the full transcript if you need more.
 
 ## How it works
 
@@ -270,6 +287,7 @@ Some design decisions worth knowing:
 - **Running subagents come from the `Stop` input's `background_tasks`.** Background Bash commands and monitors aren't waited for, since they're often dev servers that never finish.
 - **It leaves the compaction summary alone.** Whatever a `PreCompact` hook prints becomes instructions for the summary, so the hook prints nothing. Shaping the summary like a checkpoint was tried and dropped, since no one has measured whether it helps.
 - **Restore text stays under 9,500 characters.** Hook output over 10,000 characters is moved to a file and only the first 2,000 reach Claude, which would cut off the next actions at the end.
+- **Your words are picked by rules, not by a model.** If it isn't clear who said something, it's left out. Missing a sentence is better than presenting someone else's words as yours.
 - **Checkpoints use `additionalContext`, not `decision: block`.** A block gets stored in the transcript as a hook error, and models then wrote about that "error" in their checkpoints.
 - **Two steps keep the log format safe.** Claude writes to a temporary file, and the hook adds the header and timestamp when moving it into the log. Any `#` or `##` headers in the body get demoted so they can't look like new log sections. Code blocks are left alone.
 - **Hooks never block your work.** Every failure is caught, logged and reported later, and the script always exits 0. A failed `/clear` restore is reported right away.
@@ -296,6 +314,8 @@ Some design decisions worth knowing:
 - **`/clear` is manual.** No hook can run it.
 - **Resuming takes one input.** A new session waits for you, so `.` or any short message is required.
 - **Checkpoints are visible and cost tokens.** Each one adds a short turn. Adjust `checkpoint_every_pct` if that's too frequent.
+- **Your words are only as complete as the log.** Requests are cut at 400 characters, so the end of a long instruction can be missing. Text that another program types into the terminal can't be told apart from yours.
+- **The model adds the `[오너 요청]` labels, so they can be wrong.** In testing, 1 of 15 checkpoints had a wrong one. Older checkpoints have no labels.
 - **A fresh `claude` can't tell which terminal it continues.** It restores the newest record and lists the other terminals' recent work, so Claude asks before continuing. After a `/clear`, each terminal follows its own chain.
 - **`context_window` is manual.** The hook input doesn't include it.
 - **Non-interactive detection relies on an undocumented value.** `CLAUDE_CODE_ENTRYPOINT` is `sdk-cli` under `claude -p`. If it's missing, the session is treated as interactive.
@@ -338,7 +358,7 @@ This removes the hooks and commands. Files already written to your projects stay
 
 ## Why it works this way
 
-[docs/evidence.md](docs/evidence.md) collects the sources behind the design, quoted and checked: Anthropic's context engineering guidance, Chroma's context rot report, and the short-context paper. It also has the measurements from real sessions that set the defaults, and the popular claims that couldn't be verified.
+[docs/evidence.md](docs/evidence.md) collects the sources behind the design, quoted and checked: Anthropic's context engineering guidance, Chroma's context rot report, the short-context paper, and papers that measured how compaction loses instructions and records. It also has the measurements from real sessions that set the defaults, and the popular claims that couldn't be verified.
 
 ## Development
 
