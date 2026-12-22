@@ -66,9 +66,15 @@ PASTED = re.compile(r"<pasted_content\b.*?(?:</pasted_content[^>]*>|\Z)", re.S)
 # 혼자서는 뜻이 없는 답. 자모·숫자·기호를 뺀 뒤에 본다
 EMPTY_REPLY = re.compile(r"(?:네|넵|예|응|웅|어|음|그래|좋아|오케이|굿|고고|계속|이어서|마저|일단|그럼|바로)*"
                          r"(?:진행)?(?:해|해줘|하자|해봐|해보자)?|ok|okay|yes|yep|go|continue|proceed|sure|thanks", re.I)
+# re.A: 한글은 글자로 치지 않아 "키는sk-…를"처럼 붙어 있어도 키만 가린다. 평범한 말이 걸리는 sk-와 Bearer는 숫자가 있어야 한다.
+# sk-의 {0,80}과 eyJ 앞의 조건은 같은 글을 되풀이해 훑지 않게 한다
 SECRET = re.compile(
-    r"\bsk-[\w-]{16,}|\bghp_\w{16,}|\bgithub_pat_\w{10,}|\bAKIA[0-9A-Z]{16}\b"
-    r"|\bBearer\s+[\w.~+/-]{10,}|\bxox[bp]-[\w-]{8,}"
+    r"\bsk-(?=[\w-]{0,80}\d)[\w-]{16,}|\bgh[pousr]_\w{16,}|\bgithub_pat_\w{10,}|\bglpat-[\w-]{16,}|\bnpm_[A-Za-z0-9]{30,}"
+    r"|\bA[KS]IA[0-9A-Z]{16}\b|\bAIza[\w-]{30,}|\b[sr]k_live_\w{16,}|\bxox[a-z]-[\w-]{8,}|\bxapp-[\w-]{8,}"
+    r"|\bBearer\s+(?=[\w.~+/-]*\d)[\w.~+/-]{10,}|(?<![\w-])eyJ[\w-]+\.eyJ[\w-]+\.[\w-]+"
+    # 개인 키는 끝줄까지. 끝줄이 없으면(잘린 기록) 키로 보이는 줄까지만 가려 뒤의 글을 지우지 않는다
+    r"|-----BEGIN [A-Z ]{0,30}PRIVATE KEY(?: BLOCK)?-----"
+    r"(?:(?:[\w\s+/=:,.\\\"'>|]|-(?!----))*-----END [A-Z ]{0,30}PRIVATE KEY(?: BLOCK)?-----|(?:[\s\\\"'>|]*[A-Za-z0-9+/=]{20,})+)", re.A
 )
 # 백그라운드 Bash·모니터는 기다리지 않는다. 개발 서버처럼 끝나지 않는 명령이 흔하다 (실제 기록 13세션 중 다수)
 NO_WAIT_TASKS = {"shell", "monitor"}
@@ -159,12 +165,13 @@ def _lock(root):
 
 def save_state(root, changed):
     """바뀐 세션 칸만 최신 상태에 덮어쓴다. 같은 폴더의 다른 세션이 그 사이 저장한 것을 지우지 않는다.
-    쓰다가 죽어도 깨지지 않게 교체한다. 끝내 못 잠그면 저장하지 않는다. 다음 턴에 한 번 더 적힐 수 있지만 남의 칸은 안전하다."""
-    lock = _lock(root) if fcntl else None
-    if fcntl and lock is None:
-        log_error(root, TimeoutError(f"상태 파일 잠금을 {LOCK_WAIT}초 안에 얻지 못해 저장하지 못했습니다"))
-        return
+    쓰다가 죽어도 깨지지 않게 교체한다. 끝내 못 잠그면 저장하지 않는다. 다음 턴에 한 번 더 적힐 수 있지만 남의 칸은 안전하다.
+    저장하지 못하면 오류만 적고 False를 준다. 저장 때문에 이미 만든 안내문을 버리지 않는다."""
+    lock = None
     try:
+        lock = _lock(root) if fcntl else None
+        if fcntl and lock is None:
+            raise TimeoutError(f"상태 파일 잠금을 {LOCK_WAIT}초 안에 얻지 못해 저장하지 못했습니다")
         state = load_state(root)
         for sid, sess in changed.items():
             state.pop(sid, None)
@@ -177,6 +184,10 @@ def save_state(root, changed):
         except BaseException:
             Path(tmp).unlink(missing_ok=True)
             raise
+        return True
+    except OSError as e:  # TimeoutError도 OSError다
+        log_error(root, e)
+        return False
     finally:
         if lock is not None:
             os.close(lock)
@@ -337,7 +348,7 @@ def _model_tag(entry):
     if not isinstance(model, str) or not model or model.startswith("<"):  # <synthetic> 오류 메시지
         return None
     effort = entry.get("effort")
-    model = model.removeprefix("claude-")
+    model = model[len("claude-"):] if model.startswith("claude-") else model  # removeprefix는 3.9부터
     return f"{model}/{effort}" if isinstance(effort, str) and effort else model
 
 
@@ -393,7 +404,7 @@ def render_turn(turn, now, session=None):
     prompt = mask_secrets(owner_text(turn["prompt"]) or turn["prompt"])
     reply = mask_secrets(turn["reply"])
     files = mask_secrets(", ".join(turn["files"]))
-    agents = mask_secrets(" · ".join(_clip(a, 80) for a in dict.fromkeys(turn.get("agents", []))))
+    agents = " · ".join(_clip(mask_secrets(a), 80) for a in dict.fromkeys(turn.get("agents", [])))
     tag = (f" session={session[:8]}" if session else "") + (f" model={turn['model']}" if turn.get("model") else "")
     lines = ["", f"## {now:%Y-%m-%d %H:%M} turn{tag}", f"**요청:** {_clip(prompt, 400)}"]
     if reply:
@@ -648,8 +659,11 @@ def on_stop(data):
             if handoff_id != sess.get("handoff_seen"):  # 방금 수동으로 남겼으니 겹쳐 쓰지 않는다
                 sess["handoff_seen"] = handoff_id
                 sess["last_ckpt"] = tokens
-            elif not active and not is_noninteractive(_entrypoint()):
-                action = decide_checkpoint(load_config(root, (data.get("context_window") or {}).get("context_window_size")), sess, tokens)
+            # plan 모드에서는 훅이 허용해도 쓰기마다 허락 창이 뜬다 (2026-12-22 실측). 벗어난 뒤의 Stop에서 요청한다
+            elif not active and data.get("permission_mode") != "plan" and not is_noninteractive(_entrypoint()):
+                window = data.get("context_window")
+                window = window.get("context_window_size") if isinstance(window, dict) else None
+                action = decide_checkpoint(load_config(root, window), sess, tokens)
                 # 서브에이전트가 도는 중이면 결과가 빠진 체크포인트가 되고, /clear하면 결과를 받을 세션이 사라진다
                 if action != "none" and waiting_on(data.get("background_tasks")) and sess.get("deferred", 0) < MAX_DEFER:
                     sess["deferred"] = sess.get("deferred", 0) + 1
@@ -666,9 +680,9 @@ def on_stop(data):
                     }}
     finally:  # 커서를 못 남기면 다음 Stop마다 같은 턴이 다시 쌓이고 같은 오류가 반복된다
         _move_cursor(entries, sess)
-        _note_orca(sess)
-        save_state(root, {sid: sess})
-    if output:
+        _note_chat(sess)
+        saved = save_state(root, {sid: sess})
+    if output and saved:  # 요청한 것을 적어 두지 못하면 턴마다 다시 요청하게 된다
         print(json.dumps(output, ensure_ascii=False))
 
 
@@ -707,7 +721,7 @@ def on_session_end(data):
         consume_pending(root, _tokens(entries, sess), sid, data.get("transcript_path"), datetime.now())
     finally:
         _move_cursor(entries, sess)
-        _note_orca(sess)
+        _note_chat(sess)
         save_state(root, {sid: sess})
 
 
@@ -716,10 +730,12 @@ def _orca_chat():
     return os.environ.get("ORCA_AGENT_SESSION_ID") if _entrypoint() == "orca" else None
 
 
-def _note_orca(sess):
-    """/clear 뒤에도 같은 채팅을 찾게 한다. 이유는 bot_context에."""
+def _note_chat(sess):
+    """/clear 뒤에도 같은 채팅을 찾게 한다. Orca 채팅은 Orca id로(이유는 bot_context에), 터미널은 Claude Code의 프로세스 번호로 찾는다."""
     if _orca_chat():
         sess["orca"] = _orca_chat()
+    if os.environ.get("CLAUDE_PID"):
+        sess["pid"] = os.environ["CLAUDE_PID"]
 
 
 def _sections(text):
@@ -918,7 +934,7 @@ def build_context(root, source, now, session=None, unsure=False, sid=None):
     """sid: 이 글을 받는 세션. 다른 대화의 기록을 받으면 그 위치를 상태에 남긴다."""
     if source not in ("clear", "startup", "compact", "new-chat"):
         return None
-    borrowed, took = False, None
+    known, borrowed, took = bool(session), False, None
     if source != "compact" and session and not _has_record(root, session):
         took = _took(root, session)
         if OWN_ONLY not in session:
@@ -961,6 +977,8 @@ def build_context(root, source, now, session=None, unsure=False, sid=None):
             "저장소 상태로 다음 액션이 아직 유효한지 확인한 뒤 이어가세요. 사용자의 요청이 이 작업과 무관하면 이 기록은 무시하세요. "
             f"전체 기록: {path}"
         )
+    if source == "clear" and not known:
+        guidance += "\n방금 지운 대화를 찾지 못해 이 폴더의 최신 기록을 넣었습니다. 다른 터미널의 기록일 수 있으니, 이 작업을 이을지 먼저 사용자에게 물어보세요."
     if borrowed:
         guidance += "\n방금 지운 대화가 남긴 기록이 없어, 같은 폴더의 다른 터미널 기록을 대신 넣었습니다. 이 작업을 이을지 먼저 사용자에게 물어보세요."
     if took and took != here:
@@ -1127,9 +1145,12 @@ def new_errors(root):
     if not log.exists():
         return None
     lines = log.read_text(errors="replace").splitlines()
-    with (root / DIR / "hook-errors.old.log").open("a") as f:
-        f.write("".join(l + "\n" for l in lines))
-    log.unlink()
+    try:
+        with (root / DIR / "hook-errors.old.log").open("a") as f:
+            f.write("".join(l + "\n" for l in lines))
+        log.unlink()
+    except OSError:  # 옮기지 못하면 다음에 또 알린다
+        pass
     if not lines:
         return None
     return f"leneu-session 훅 오류 {len(lines)}건 (hook-errors.old.log). 마지막: {lines[-1][:200]}"
@@ -1164,17 +1185,23 @@ def _lineage(root, sid, state=None, limit=10):
 
 
 def _closing_session(root, data):
-    """이 터미널의 세션들. /clear면 방금 닫힌 세션부터. 새로 시작하면 모른다."""
+    """이 터미널의 세션들. /clear면 방금 닫힌 세션부터. 새로 시작하면 모른다.
+    /clear는 같은 프로세스에서 새 세션을 열므로 같은 번호의 가장 최근 세션이 방금 닫힌 대화다. 폴더에 하나뿐인 .cleared는 다른 터미널이
+    덮어쓰거나 SessionEnd가 잘리면 틀리므로(2026-12-22 재현) 번호로 못 찾을 때만 쓴다."""
     cleared = root / DIR / ".cleared"
     closed = cleared.read_text().strip() if cleared.exists() else None
-    cleared.unlink(missing_ok=True)
-    source, sid = data.get("source"), data.get("session_id")
-    if source != "clear" or not closed:
-        return None
-    if sid:
-        state = load_state(root)
-        state.setdefault(sid, {})["from"] = closed
-        save_state(root, {sid: state[sid]})
+    try:
+        cleared.unlink()
+    except OSError:  # 없거나 지울 수 없다
+        pass
+    sid, pid, state = data.get("session_id"), os.environ.get("CLAUDE_PID"), load_state(root)
+    if data.get("source") != "clear":
+        closed = None
+    elif pid:
+        closed = next((s for s, sess in reversed(list(state.items())) if s != sid and sess.get("pid") == pid), closed)
+    if sid and (pid or closed):  # 시작할 때마다 번호를 적어야 예전에 같은 번호를 쓴 세션과 헷갈리지 않는다
+        more = {**({"pid": pid} if pid else {}), **({"from": closed} if closed else {})}
+        save_state(root, {sid: {**state.get(sid, {}), **more}})
     return _lineage(root, closed)
 
 
@@ -1188,9 +1215,12 @@ def on_session_start(data):
     output = {}
     bot = is_orca_bot(root)
     context = None
+    for tidy in (lambda: _recover_pending(root), lambda: prune_logs(root, load_config(root), datetime.now())):
+        try:
+            tidy()
+        except Exception as e:  # 정리하지 못해도 기록은 넣는다
+            log_error(root, e)
     try:
-        _recover_pending(root)
-        prune_logs(root, load_config(root), datetime.now())
         if bot:
             context = bot_context(root, data, datetime.now())
         elif data.get("source") == "compact":
@@ -1281,6 +1311,9 @@ def on_pre_tool_use(data):
     if not is_allowed_write(root, tool_input.get("file_path")):
         return
     out = {"hookEventName": "PreToolUse", "permissionDecision": "allow", "permissionDecisionReason": "leneu-session 기록"}
+    content = tool_input.get("content")
+    if isinstance(content, str) and mask_secrets(content) != content:
+        out["updatedInput"] = {**tool_input, "content": mask_secrets(content)}
     print(json.dumps({"hookSpecificOutput": out}, ensure_ascii=False))
 
 
@@ -1604,6 +1637,39 @@ def test_mask_secrets():
         out = mask_secrets(f"키는 {secret} 입니다")
         assert secret not in out and "키는" in out and "입니다" in out, out
     assert mask_secrets("일반 문장 task-sk 와 skill") == "일반 문장 task-sk 와 skill"
+
+
+def _fake_keys():
+    """모두 가짜다. 저장소 검사에 걸리지 않게 접두어를 떼어 적는다."""
+    a = "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5bC7d"
+    pem = "-----BEGIN {0}-----\n{1}\n{1}\nAb1=\n-----END {0}-----"
+    return ["sk-" + "ant-api03-" + a, "AS" + "IA" + "ABCDEFGH12345678", "AI" + "za" + a[:35], "gl" + "pat-" + a[:20], "np" + "m_" + a[:36],
+            "xa" + "pp-1-A0-" + a[:24], "ey" + "JhbGciOiJ9.ey" + "JzdWIiOiJ9." + a, "Bea" + "rer " + a, "sk" + "_live_" + a[:24], "rk" + "_live_" + a[:24],
+            *("gh" + c + "_" + a[:36] for c in "pousr"), *("xo" + "x" + c + "-" + a for c in "abeoprs"),
+            *(pem.format(kind + "PRIVATE " + "KEY", a) for kind in ("", "RSA ", "OPENSSH ", "ENCRYPTED "))]
+
+
+def test_mask_secrets_hides_only_the_key():
+    for key in _fake_keys():
+        for front, back in (("키는 ", " 입니다"), ("키는", "를 써"), ("token=", "\n다음 줄"), ('{"k": "', '"}')):
+            assert mask_secrets(front + key + back) == front + "[비밀값 가림]" + back, (front, key, mask_secrets(front + key + back))
+    head = "-----BEGIN PRIVATE " + "KEY-----"
+    for text in ("Bearer authentication is required", "Bearer Authorization 헤더", "Bearer 토큰인증방식을사용하도록 바꿨다 2번", "sk-learn-pipeline-example-notebook",
+                 "/path/sk-toggleable-content-main.css", "npm_config_registry_something_long_name", "password=S3cretPw99!", "eyJ.eyJ.", f"`{head}` 로 시작하면 키다\n### 다음 액션\n1. 할 일"):
+        assert mask_secrets(text) == text, mask_secrets(text)
+    cut = f"{head}\n{'aB3d' * 16}\n{'aB3d' * 16}\n### 다음 액션\n1. 할 일"  # 끝줄이 잘렸다
+    assert mask_secrets(cut) == "[비밀값 가림]\n### 다음 액션\n1. 할 일"
+
+
+def test_mask_secrets_stays_fast_on_large_text():
+    n = 300000
+    head = "-----BEGIN PRIVATE " + "KEY-----"
+    for piece in ("sk-", "sk-a", "eyJ", "eyJa.", "eyJ-", "Bearer ", "Bearer a", "Bearer" + " " * 500, "ghp_", "xoxb-", "AIza", "-----BEGIN ", head, head + "a ",
+                  head + "a" * 19 + " ", "-", " ", "a", "가나다 ", "a1B2"):
+        for text in (piece * (n // len(piece)), head + piece * (n // len(piece)) + "!"):
+            t = time.perf_counter()
+            mask_secrets(text)
+            assert time.perf_counter() - t < 3, (piece[:40], time.perf_counter() - t)
 
 
 def test_render_turn_format_and_clipping():
@@ -2222,6 +2288,20 @@ def test_on_pre_tool_use_allows_and_stays_silent_otherwise():
     assert out["hookSpecificOutput"]["permissionDecision"] == "allow"
     assert _capture(on_pre_tool_use, dict(data, tool_input={"file_path": "/etc/passwd"})) is None
     assert _capture(on_pre_tool_use, dict(data, tool_name="Edit")) is None
+
+
+def test_saved_checkpoint_and_handoff_have_secrets_masked():
+    root = _project()
+    key = _fake_keys()[0]
+    for name in (".pending-checkpoint-s1.md", "handoffs/handoff-20261109-1500-s1.md"):
+        path = str(root / DIR / name)
+        write = lambda text: _capture(on_pre_tool_use, {"cwd": str(root), "tool_name": "Write", "tool_input": {"file_path": path, "content": text}})["hookSpecificOutput"]
+        plain = "# 제목\r\n\n  kim@x.io 010-1234-5678\t끝 \n\n"
+        out = write(plain)
+        assert out["permissionDecision"] == "allow" and "updatedInput" not in out  # 가릴 것이 없으면 건드리지 않는다
+        out = write(plain + f"키는{key}를 써\n" + plain)
+        assert out["permissionDecision"] == "allow"
+        assert out["updatedInput"] == {"file_path": path, "content": plain + "키는[비밀값 가림]를 써\n" + plain}
 
 
 def test_on_session_start_outputs_additional_context():
@@ -3510,7 +3590,7 @@ def test_bot_thread_that_moved_to_a_project_is_still_a_bot_chat():
 def test_commands_act_on_the_project_the_chat_started_in():
     start = Path(tempfile.mkdtemp()).resolve()
     (start / "sub").mkdir()
-    run = lambda *a, project=start: subprocess.run([sys.executable, __file__, "--project", str(project), *a], cwd=start / "sub",
+    run = lambda *a, project=start: subprocess.run([sys.executable, str(Path(__file__).resolve()), "--project", str(project), *a], cwd=start / "sub",
                                                    capture_output=True, text=True).stdout
     assert str(start / DIR) in run("--init") and (start / DIR).is_dir() and not (start / "sub" / DIR).exists()
     assert str(start / DIR) in run("--handoff-path") and "껐습니다" in run("--stop")
@@ -3575,6 +3655,110 @@ def test_clear_does_not_point_to_a_missing_or_repeated_record():
     (root / DIR / "logs" / "2026-11-08.md").unlink()  # keep_log_days로 지워졌다
     ctx = clear("n3", "n4")
     assert "n2요청" in ctx and "이어받아 시작" not in ctx
+
+
+def _two_claudes(root):
+    """번호가 다른 두 Claude Code가 한 폴더에서 저마다 체크포인트를 남겼다."""
+    for sid, pid in (("a1", "11"), ("b1", "22")):
+        _with_pid(pid, _stop, root, 47000, sid=sid, prompt=f"{sid}요청")
+        (root / DIR / f".pending-checkpoint-{sid}.md").write_text(f"### 다음 액션\n{sid}표식\n")
+        _with_pid(pid, _stop, root, 47000, sid=sid)
+
+
+def _with_pid(pid, fn, *args, **kw):
+    return _with_env({"CLAUDE_PID": pid} if pid else {}, lambda: fn(*args, **kw))
+
+
+def _begin(root, sid, pid, source="clear"):
+    return _given(_with_pid(pid, _capture, on_session_start, {"cwd": str(root), "source": source, "session_id": sid}))
+
+
+def _finish(root, sid, pid):
+    _with_pid(pid, _capture, on_session_end, {"cwd": str(root), "session_id": sid, "reason": "clear"})
+
+
+def test_overlapping_clears_keep_to_their_own_terminal():
+    for order in ("ab", "ba"):
+        root = _project()
+        _two_claudes(root)
+        _finish(root, "a1", "11")
+        _finish(root, "b1", "22")  # .cleared를 덮어쓴다
+        got = {t: _begin(root, t + "2", {"a": "11", "b": "22"}[t]) for t in order}
+        assert "a1표식" in got["a"] and "b1표식" not in got["a"] and "b1표식" in got["b"] and "a1표식" not in got["b"], order
+        assert not any("물어보세요" in c for c in got.values())
+
+
+def test_clear_without_session_end_finds_its_terminal():
+    root = _project()
+    _two_claudes(root)
+    ctx = _begin(root, "a2", "11")  # SessionEnd가 잘려 .cleared가 없다
+    assert "a1표식" in ctx and "b1표식" not in ctx and "물어보세요" not in ctx
+    ctx = _begin(root, "a3", "11")  # 연달아 두 번. a2는 아무것도 남기지 않았다
+    assert "a1표식" in ctx and "b1표식" not in ctx and load_state(root)["a3"]["from"] == "a2"
+    _begin(root, "c1", "11", "startup")  # 예전에 a가 쓰던 번호를 새 Claude Code가 받았다
+    assert load_state(root)["c1"]["pid"] == "11" and "from" not in load_state(root)["c1"]
+    _begin(root, "c2", "11")
+    assert load_state(root)["c2"]["from"] == "c1"
+
+
+def test_clear_without_a_process_number_uses_the_mark_or_asks():
+    """CLAUDE_PID를 주지 않는 예전 Claude Code."""
+    root = _project()
+    _two_claudes(root)
+    _finish(root, "a1", None)
+    ctx = _begin(root, "a2", None)
+    assert "a1표식" in ctx and "b1표식" not in ctx and "물어보세요" not in ctx and "pid" not in load_state(root)["a2"]
+    for pid in (None, "99"):  # 표식도 없고 번호로도 못 찾는다
+        ctx = _begin(root, "x", pid)
+        assert "b1표식" in ctx and "다른 터미널의 기록일 수 있으니" in ctx and "먼저 사용자에게 물어보세요" in ctx
+
+
+def test_unwritable_folder_still_restores():
+    if os.name == "nt" or os.geteuid() == 0:  # root는 읽기 전용 폴더에도 쓴다
+        return
+    for old_error in (False, True):
+        root = _project()
+        _two_claudes(root)
+        _finish(root, "a1", "11")
+        (root / DIR / ".pending-checkpoint-zz.md").write_text("### 다음 액션\n못옮긴것\n")
+        if old_error:
+            log_error(root, ValueError("예전오류"))
+        locked = [root / DIR / "logs", root / DIR]
+        for d in locked:
+            d.chmod(0o555)
+        try:
+            new, cleared = _begin(root, "n1", "33", "startup"), _begin(root, "a2", "11")
+            orca = _with_entrypoint("orca", lambda: _in_chat("o-1", _begin, root, "o1", None, "startup"))
+        finally:
+            for d in reversed(locked):
+                d.chmod(0o755)
+        assert "b1표식" in new and "b1표식" in orca and "a1표식" in cleared and "b1표식" not in cleared
+
+
+def test_failed_state_save_is_reported_and_keeps_the_context():
+    root = _project()
+    _two_claudes(root)
+    old, os.replace = os.replace, lambda *a: (_ for _ in ()).throw(OSError(28, "No space left on device"))
+    try:
+        out = _capture(on_session_start, {"cwd": str(root), "source": "startup", "session_id": "n1"})
+        _finish(root, "a1", "11")
+        cleared = _begin(root, "a2", "11")
+        asked = _stop(root, 400000, sid="a1")
+    finally:
+        os.replace = old
+    assert "b1표식" in _given(out) and "No space left" in out["systemMessage"] and "a1표식" in cleared
+    assert asked is None and not list((root / DIR).glob(".state-*"))  # 적어 두지 못한 요청은 하지 않는다
+    assert _stop(root, 400000, sid="a1")
+
+
+def test_plan_mode_waits_with_the_checkpoint():
+    root = _project()
+    _turn(root, "s1", "첫요청")
+    _hook("Stop", root, root)
+    for mode, asks in (("plan", False), ("plan", False), ("default", True)):
+        _turn(root, "s1", f"{mode}요청", 400000)
+        assert bool(_hook("Stop", root, root, permission_mode=mode)) == asks, mode
+    assert _log_text(root).count("plan요청") == 2
 
 
 def test_window_size_comes_from_config_then_hook_then_default():
@@ -3750,7 +3934,7 @@ def test_restore_does_not_treat_suggestions_as_approved():
 
 
 def selftest():
-    for name in ("CLAUDE_PROJECT_DIR", "CLAUDE_CODE_SESSION_ID"):
+    for name in ("CLAUDE_PROJECT_DIR", "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID"):
         os.environ.pop(name, None)  # 시험을 돌리는 Claude Code의 값에 흔들리지 않게
     os.environ["CLAUDE_CODE_ENTRYPOINT"] = "cli"  # 어디서 돌려도 대화형 기준으로 검사한다
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

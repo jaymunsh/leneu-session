@@ -77,7 +77,8 @@ Everything stays in `.leneu-session/` inside your project. The folder has its ow
 | `hook-errors.log` | Hook failures, shown at the next session start |
 
 - **Nothing is recorded until you turn it on,** and the plugin sends nothing anywhere itself. Restored records do enter your conversation with Claude.
-- **Common secret formats are always masked** in the turn logs and checkpoints: `sk-…`, `ghp_…`, `github_pat_…`, `AKIA…`, `Bearer …`, `xoxb-…` and `xoxp-…`. Other passwords, personal data and confidential text are not masked. Neither are handoffs, briefs and entries you ask Claude to log, although Claude is told to leave secrets out of handoffs.
+- **Keys with a recognizable format are always masked** in turn logs, checkpoints and handoffs: `sk-…` and `Bearer …` (when they contain a digit), GitHub (`ghp_…` and the other `gh?_…` tokens, `github_pat_…`), GitLab `glpat-…`, npm `npm_…`, AWS key IDs (`AKIA…`, `ASIA…`), Google `AIza…`, Stripe `sk_live_…` and `rk_live_…`, Slack `xox?-…` and `xapp-…`, JWTs and private key blocks.
+- **Everything else is not masked:** passwords such as `password=…`, other key formats, personal data and confidential text. Project briefs and entries you ask Claude to log aren't masked at all.
 - **Only its own checkpoint and handoff files are approved automatically.** Your deny and ask rules still apply.
 - **A repository that commits `.leneu-session/` turns the plugin on** for anyone who has it installed, and its contents reach Claude, much like a `CLAUDE.md`.
 
@@ -87,6 +88,7 @@ Everything stays in `.leneu-session/` inside your project. The folder has its ow
 - Each checkpoint is a visible short turn and costs tokens (median about 2,700).
 - What you said is only as complete as the log, so the end of a long instruction can be missing.
 - Claude adds the `[오너 요청]` (you asked for it) and `[내 제안]` (its own idea) labels itself. In testing, 1 of 15 checkpoints had a wrong one.
+- No checkpoints are saved in plan mode, because Claude Code would stop to ask permission for each one. Turns are still logged, and the checkpoint comes once you leave plan mode.
 - One long turn can overshoot the `/clear` suggestion, because hooks only run between turns.
 - It hasn't been tested in auto mode, and comparisons were made only with a small model and few runs.
 - Only Claude Code is supported. Some fixed lines and log labels are in Korean, whatever language you use.

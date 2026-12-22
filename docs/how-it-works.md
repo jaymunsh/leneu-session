@@ -25,7 +25,7 @@ Up to 6,000 characters, skipping sections that don't apply:
 | Resume or fork | Nothing, since the conversation is already present |
 | `claude -p` | Nothing. Turns are still logged, but no checkpoints are requested |
 
-- **Several terminals on one folder don't mix.** Each record carries a session tag, and each `/clear` remembers which session it continues. If a terminal has no record at all, it gets the folder's newest one, marked as another terminal's, and Claude asks before continuing.
+- **Several terminals on one folder don't mix.** Each record carries a session tag, and `/clear` finds the session you just closed by the Claude Code process it ran in. If that session can't be found or never left a record, the terminal gets the folder's newest one with a note that it's from, or may be from, another terminal, and Claude asks before continuing.
 - **Work taken over from another terminal stays findable.** If a new terminal continued an earlier record and you type `/clear` before it saves its own checkpoint, Claude gets the terminal's own turns and the file and heading of that first record, to read first if the work continues it. The record itself isn't injected again.
 - **Your own words come along.** Up to 2,000 characters of what you recently said in the same chain of sessions are added verbatim, if there's room. Short replies, text inserted by Orca and mail from other agents are left out, and so is anything whose speaker isn't clear.
 - **Claude is told to search before answering about the past,** in the logs and the original transcript.
@@ -47,7 +47,7 @@ On 1M-window models auto-compact fires at about 367K–400K tokens, after the 30
 |---|---|
 | `Stop` | Logs new turns, moves a finished checkpoint into the log, asks for a new one when due |
 | `SessionStart` | Recovers a checkpoint left by an interrupted session, prunes old logs if configured, injects the context above, reports hook errors, turns on new worktrees |
-| `PreToolUse` | Auto-approves only the plugin's own checkpoint and handoff files. In an Orca bot's Home Chat, notes `new-chat` |
+| `PreToolUse` | Auto-approves only the plugin's own checkpoint and handoff files, and masks keys in them. In an Orca bot's Home Chat, notes `new-chat` |
 | `PreCompact`, `PostCompact` | Log the size and idle time of a finished compaction and where the full transcript is. The summary is left to Claude Code |
 | `SessionEnd` | Logs a turn you interrupted with Esc, which `Stop` never saw |
 
